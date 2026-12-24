@@ -41,6 +41,7 @@
  * own consequence, and a memo the tokens did not move costs no read.
  */
 import type { NotificationHost } from "../../shared/quota-notification-presenter.js";
+import { type CpaReads, createCpaReads } from "./cpa.js";
 import { createServerEpoch, type ServerEpoch } from "./epoch.js";
 import { type CacheObservation, startDataEvents } from "./events.js";
 import { type RoutedServerSource, startDataLifecycle } from "./lifecycle.js";
@@ -94,6 +95,8 @@ export interface GuiData {
    */
   readonly epoch: ServerEpoch;
   readonly reads: DashboardReads;
+  /** The CPA plugin's quota, when the plugin is installed. */
+  readonly cpa: CpaReads;
   /**
    * The scoped viewers, kept on the surface: it is the seam a view that wants to
    * say "the server stopped polling for this window" reads `state` and
@@ -191,6 +194,9 @@ export function createGuiData(ctx: WindowContext, options: GuiDataOptions = {}):
   const reads = createDashboardReads((rpcId, method, input, options) =>
     server.RpcAsync(rpcId, method, input, options),
   );
+  const cpa = createCpaReads((rpcId, method, input, options) =>
+    server.RpcAsync(rpcId, method, input, options),
+  );
   const verdict = createSessionVerdict({ sessions, reads, notifications });
   delivered = verdict;
   const viewers = createScopedViewers({ read: reads });
@@ -245,6 +251,7 @@ export function createGuiData(ctx: WindowContext, options: GuiDataOptions = {}):
     tokens,
     epoch,
     reads,
+    cpa,
     viewers,
     sessions,
     onCacheObserver(listener) {

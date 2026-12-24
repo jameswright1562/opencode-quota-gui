@@ -32,6 +32,39 @@ function createRequest() {
 }
 
 describe("the read seam", () => {
+  it("unwraps Desktop RPC responses once for the panel and watch calls", async () => {
+    const { request, reads } = createRequest();
+    const settings = {
+      values: { "dashboard.enabled": true },
+      visibility: { hiddenCards: [], hiddenRows: [] },
+    };
+    for (const json of [{ output: settings }, settings]) {
+      request.mockResolvedValueOnce({ ok: true, status: 200, json, text: "" });
+      expect(await reads.read("settings")).toEqual({ ok: true, data: settings });
+    }
+    request.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: { output: { active: false } },
+      text: "",
+    });
+    expect(await reads.watch({ scope: "quota", attemptNonce: "test" })).toEqual({
+      ok: true,
+      data: { active: false },
+    });
+  });
+
+  it("rejects malformed settings before rendering", async () => {
+    const { request, reads } = createRequest();
+    for (const json of [{ output: null }, { output: {} }, { values: {} }, { visibility: {} }]) {
+      request.mockResolvedValueOnce({ ok: true, status: 200, json, text: "" });
+      expect(await reads.read("settings")).toMatchObject({
+        ok: false,
+        error: { kind: "malformed" },
+      });
+    }
+  });
+
   it("moves a decoded body into the caller's result and forgets the last failure", async () => {
     const { request, reads } = createRequest();
     const snapshot = { cards: [] };

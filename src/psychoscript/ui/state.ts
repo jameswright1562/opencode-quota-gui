@@ -23,6 +23,7 @@ import type {
 import type { RangeKey } from "../../contracts/ranges.js";
 import type { UsageActivitySnapshot } from "../../contracts/usage.js";
 import type { BreakdownSort } from "../../ui/model-analytics.js";
+import type { CpaSnapshot } from "../data/cpa.js";
 import type { GuiData } from "../data/index.js";
 import type { ReadFailure, ReadOutcome } from "../data/rpc.js";
 import type { DataReadTopic, DataTokens } from "../data/tokens.js";
@@ -269,9 +270,11 @@ export function createViewState(): ViewState {
 
 /** The window's reads, one per unit a view draws. */
 export interface SurfaceReads {
-  /** The session header's mark strip: providers and their peak/off-peak state. */
+  /** Provider cards, visibility and the session header's peak/off-peak state. */
   readonly quota: TopicRead<QuotaSnapshot>;
-  /** The panel's body: quota cards, the range's usage and its projects. */
+  /** The CPA plugin's accounts and quota windows; fails when the plugin is absent. */
+  readonly cpa: TopicRead<CpaSnapshot>;
+  /** The range's usage and its projects. */
   readonly home: TopicRead<HomeSnapshot>;
   /** Display settings and the visibility lists a toggle writes back. */
   readonly settings: TopicRead<SettingsSnapshot>;
@@ -376,6 +379,15 @@ export function createSurfaceReads(
       topics: ["quota"],
       fire,
       load: () => data.reads.read<QuotaSnapshot>("quota"),
+    }),
+    cpa: createTopicRead<CpaSnapshot>({
+      tokens: data.tokens,
+      epoch,
+      // CPA raises no dashboard event: it re-reads whenever the quota answer
+      // does, and on the Refresh button.
+      topics: ["quota"],
+      fire,
+      load: () => data.cpa.read(),
     }),
     home,
     settings: createTopicRead<SettingsSnapshot>({

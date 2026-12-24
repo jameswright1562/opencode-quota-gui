@@ -1,6 +1,11 @@
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { defineConfig } from "vite";
+import { QUOTA_PROVIDER_REGISTRATION_SOURCE } from "./src/lib/provider-registration.ts";
+import {
+  PROVIDER_LOGO_FALLBACK_KEY,
+  resolveProviderPresentation,
+} from "./src/ui/provider-catalog.ts";
 
 const ICON_SOURCE = "src/ui/assets/provider-logos";
 const ICON_TARGET = "dist/gui-psychoscript/icons";
@@ -41,8 +46,8 @@ function themedMark(text) {
  *
  * The host resolves a plugin's own icon by its file name from the plugin
  * folder's `icons/` directory, so the marks travel as files rather than as data
- * URLs inlined into the entry: `init.js` stays small enough for the host's VM to
- * parse, and a mark is loaded only when a provider names it.
+ * URLs inlined into the entry. Desktop indexes at most 64 icons, so only ship
+ * those used by registered quota providers. The web catalog is independent.
  *
  * The target is emptied first: a mark renamed or removed upstream must stop
  * shipping, and copying over a directory that outlives the source leaves it
@@ -55,18 +60,22 @@ function providerIcons() {
     closeBundle() {
       rmSync(ICON_TARGET, { recursive: true, force: true });
       mkdirSync(ICON_TARGET, { recursive: true });
-      const marks = readdirSync(ICON_SOURCE, { withFileTypes: true })
-        .filter((entry) => entry.isFile() && entry.name.endsWith(".svg"))
-        .map((entry) => entry.name);
-      for (const mark of marks) {
+      const marks = new Set([
+        PROVIDER_LOGO_FALLBACK_KEY,
+        ...QUOTA_PROVIDER_REGISTRATION_SOURCE.map(
+          ({ id }) => resolveProviderPresentation(id).logoKey,
+        ),
+      ]);
+      if (marks.size > 64) throw new Error("Desktop supports at most 64 provider icons");
+      for (const name of marks) {
+        const mark = `${name}.svg`;
         const text = readFileSync(path.join(ICON_SOURCE, mark), "utf8");
-        const name = path.basename(mark, ".svg");
         writeFileSync(
           path.join(ICON_TARGET, mark),
           MONOCHROME_MARKS.has(name) ? themedMark(text) : text,
         );
       }
-      this.info(`provider icons: ${ICON_TARGET} (${marks.length} marks)`);
+      this.info(`provider icons: ${ICON_TARGET} (${marks.size} marks)`);
     },
   };
 }

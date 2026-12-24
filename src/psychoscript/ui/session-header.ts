@@ -34,6 +34,7 @@ import {
   VALUE,
 } from "./design.js";
 import {
+  cpaHeaderTokens,
   type DetailView,
   headerTokens,
   type TemporalChipView,
@@ -219,11 +220,14 @@ export function renderSessionHeader(surface: Surface, view: View, props: SlotPro
   // blocks, and neither costs a server request while nothing changed.
   quota.ensure();
   settings.ensure();
+  // CPA is optional: a window without the plugin gets a failed read and no marks.
+  const cpa = surface.reads.cpa;
+  cpa.ensure();
 
   // The marks are built once and pressed later, and their handlers close over
   // the session this render was given, so routing another session with the same
   // data has to rebuild them or a mark opens the previous session.
-  const version = `${quota.version()}|${settings.version()}|${props.sessionId}|${
+  const version = `${quota.version()}|${settings.version()}|${cpa.version()}|${props.sessionId}|${
     props.compact === true ? "compact" : "full"
   }|${props.active === false ? "idle" : "live"}`;
 
@@ -236,12 +240,19 @@ export function renderSessionHeader(surface: Surface, view: View, props: SlotPro
         : failureNode(surface, view, failure.message, props.sessionId);
     }
     const preferences = preferencesOf(settings.data());
-    const tokens = headerTokens(
-      snapshot,
-      preferences,
-      settings.data()?.visibility.hiddenCards ?? [],
-      settings.data()?.visibility.hiddenRows ?? [],
-    );
+    const hiddenCards = settings.data()?.visibility.hiddenCards ?? [];
+    const cpaData = cpa.data();
+    const tokens = [
+      ...headerTokens(
+        snapshot,
+        preferences,
+        hiddenCards,
+        settings.data()?.visibility.hiddenRows ?? [],
+      ),
+      ...(cpaData === undefined
+        ? []
+        : cpaHeaderTokens(cpaData, preferences, hiddenCards, Date.now())),
+    ];
     // The peak/off-peak half of the same answer: the phase the server evaluated
     // at this poll, and each model's own state. A clock in a render would make
     // the frame depend on when it was drawn, so the payload's own evaluation is

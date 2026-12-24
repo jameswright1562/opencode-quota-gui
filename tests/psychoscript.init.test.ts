@@ -192,7 +192,8 @@ function createWindow() {
       registrations.push("slot");
       return withdraw;
     },
-    AddPanel: () => {
+    AddPanel: (panel: { launcher?: boolean }) => {
+      expect(panel.launcher).toBe(false);
       registrations.push("panel");
       return withdraw;
     },

@@ -179,6 +179,10 @@ function classify(
   };
 }
 
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function createDashboardReads(request: DashboardRpcRequest): DashboardReads {
   const failures = new Map<DataReadMethod, ReadFailure>();
 
@@ -202,9 +206,24 @@ export function createDashboardReads(request: DashboardRpcRequest): DashboardRea
       return { ok: false, error: failure };
     }
 
-    if (response.ok === true && response.json !== null && response.json !== undefined) {
+    // Desktop can return the HTTP Rpc.Output envelope or an already decoded result.
+    const body = response.json;
+    const data = record(body) && "output" in body ? body.output : body;
+    if (response.ok === true && data !== null && data !== undefined) {
+      if (
+        method === "settings" &&
+        (!record(data) || !record(data.values) || !record(data.visibility))
+      ) {
+        const failure: ReadFailure = {
+          kind: "malformed",
+          status: response.status,
+          message: `${readEndpoint(method)}: invalid settings snapshot`,
+        };
+        failures.set(method, failure);
+        return { ok: false, error: failure };
+      }
       failures.delete(method);
-      return { ok: true, data: response.json };
+      return { ok: true, data };
     }
 
     const failure = classify(method, response, options?.timeout !== undefined);

@@ -81,6 +81,8 @@ export function registerContributions(ctx: WindowContext, surface: Surface): voi
   ctx.AddPanel({
     id: PANEL_ID,
     title: "Quota & Usage",
+    // The session.panel menu item below already provides the launcher.
+    launcher: false,
     description: "Quota, token usage and provider limits",
     icon: "sliders",
     order: 10,

@@ -230,6 +230,7 @@ export function createSurface(options: SurfaceOptions): Surface {
     retry() {
       options.data.retry();
       reads.quota.restart();
+      reads.cpa.restart();
       reads.restartRange();
       reads.settings.restart();
       state.write = { status: "idle" };

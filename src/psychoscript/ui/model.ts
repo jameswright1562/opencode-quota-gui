@@ -54,7 +54,15 @@ import {
   rowPercent,
   rowValueText,
 } from "../../ui/quota-semantics.js";
+import { formatResetCountdown } from "../../ui/reset-format.js";
 import { temporalModelPhaseLabel, temporalPhaseLabel } from "../../ui/temporal-format.js";
+import type {
+  CpaAccountInfo,
+  CpaQuotaReading,
+  CpaQuotaWindow,
+  CpaResetCredit,
+  CpaSnapshot,
+} from "../data/cpa.js";
 import type { Severity } from "./design.js";
 
 /** One reported row, as a line. */
@@ -246,6 +254,140 @@ export function quotaCards(
   });
 }
 
+/** CPA's own window names, in the words the OpenAI card uses. */
+const CPA_WINDOW_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  primary: "5-hour quota",
+  secondary: "Weekly quota",
+});
+
+/** CPA cards wear OpenAI's mark: they are ChatGPT/Codex accounts. */
+const CPA_LOGO_PROVIDER_ID = "openai";
+
+/** The card id a CPA account's card carries; it never collides with a server card. */
+export function cpaCardId(accountId: string): string {
+  return `cpa:${accountId}`;
+}
+
+function cpaRowView(
+  accountId: string,
+  window: CpaQuotaWindow,
+  preferences: DisplayPreferences,
+  nowMs: number,
+): RowView {
+  const key = `${cpaCardId(accountId)}|window:${window.name}`;
+  const label = CPA_WINDOW_LABELS[window.name] ?? window.name;
+  const used =
+    window.usedPercent === undefined ? undefined : Math.min(100, Math.max(0, window.usedPercent));
+  const shown =
+    used === undefined ? undefined : preferences.percentMode === "used" ? used : 100 - used;
+  const value = formatPercent(shown);
+  const countdown =
+    window.resetsAt === undefined
+      ? undefined
+      : formatResetCountdown(new Date(window.resetsAt).toISOString(), nowMs);
+  return {
+    key,
+    rowId: key,
+    label,
+    valueText:
+      preferences.percentLabelStyle === "bare" || value === "—"
+        ? value
+        : `${value} ${preferences.percentMode}`,
+    ...(shown === undefined ? {} : { percent: shown }),
+    severity: quotaSeverity(used),
+    ...(countdown === undefined ? {} : { countdown }),
+    detail: [],
+  };
+}
+
+/** When one banked reset expires, in the countdown wording the quota rows use. */
+function cpaExpiryText(credit: CpaResetCredit, nowMs: number): string {
+  if (credit.noExpiry === true) return "no expiry";
+  if (credit.expiresAt === undefined) return "unknown";
+  const countdown = formatResetCountdown(new Date(credit.expiresAt).toISOString(), nowMs);
+  return countdown === "reset" ? "expired" : `in ${countdown}`;
+}
+
+/**
+ * The banked-reset count, shown only when it is positive, as the OpenAI card
+ * does. The soonest expiry rides on the value; every reset's own expiry is a
+ * detail line. CPA leaves the expiry out when it could not fetch it, and then
+ * only the count shows.
+ */
+function cpaResetsRow(
+  accountId: string,
+  reading: CpaQuotaReading | undefined,
+  nowMs: number,
+): RowView[] {
+  const count = reading?.availableResets;
+  if (count === undefined || count <= 0) return [];
+  const key = `${cpaCardId(accountId)}|resets`;
+  const credits = reading?.resetCredits ?? [];
+  const soonest = credits[0];
+  return [
+    {
+      key,
+      rowId: key,
+      label: "Resets",
+      info: "Shown only when OpenAI reports one or more available banked resets.",
+      valueText:
+        soonest === undefined
+          ? `${count} available`
+          : `${count} available · expires ${cpaExpiryText(soonest, nowMs)}`,
+      severity: "healthy",
+      detail: credits.map((credit, index) => ({
+        label: credit.title ?? `Reset ${index + 1}`,
+        value: cpaExpiryText(credit, nowMs),
+      })),
+    },
+  ];
+}
+
+function cpaAccountsLine(account: CpaAccountInfo, reading: CpaQuotaReading | undefined): string {
+  const plan = (reading?.planType ?? account.planType).trim();
+  const parts = [plan, account.email];
+  if (account.disabled !== undefined) parts.push("disabled");
+  return parts.filter((part) => part.length > 0).join(" · ");
+}
+
+/**
+ * One card per CPA account, wearing the OpenAI mark.
+ *
+ * CPA's reading is the plugin's own, not a dashboard card, so its identity is
+ * `cpa:<account>`; a saved hidden-card entry with that id hides it. A signed-in
+ * account with no reading yet still shows, with one line saying so.
+ */
+export function cpaCards(
+  snapshot: CpaSnapshot,
+  preferences: DisplayPreferences,
+  hiddenCards: readonly string[],
+  nowMs: number,
+): CardView[] {
+  const hidden = new Set(hiddenCards);
+  const cards: CardView[] = [];
+  for (const account of snapshot.accounts) {
+    const cardId = cpaCardId(account.id);
+    if (hidden.has(cardId)) continue;
+    const reading = snapshot.quotas[account.id];
+    cards.push({
+      cardId,
+      providerId: CPA_LOGO_PROVIDER_ID,
+      providerLabel: "CPA",
+      logoKey: logoFor(CPA_LOGO_PROVIDER_ID),
+      accounts: cpaAccountsLine(account, reading),
+      stale: false,
+      rows: [
+        ...(reading?.windows ?? []).map((window) =>
+          cpaRowView(account.id, window, preferences, nowMs),
+        ),
+        ...cpaResetsRow(account.id, reading, nowMs),
+      ],
+      errors: reading === undefined ? ["No quota reading has been recorded yet."] : [],
+    });
+  }
+  return cards;
+}
+
 /**
  * The session header's marks: one per visible card.
  *
@@ -300,6 +442,79 @@ export function headerTokens(
       details: rings.length > 0 ? rings.map(toDetail) : details,
       ariaLabel: spoken,
       severity: worstSeverity(rings.length > 0 ? rings : details),
+    });
+  }
+  return tokens;
+}
+
+/**
+ * The top bar's CPA marks: one per account, each with its own windows.
+ *
+ * They are always drawn, whichever provider the session uses. The tooltip names
+ * the account, which the identical marks cannot. An account with no reading yet
+ * keeps its mark and says so, rather than vanishing from the bar.
+ */
+export function cpaHeaderTokens(
+  snapshot: CpaSnapshot,
+  preferences: DisplayPreferences,
+  hiddenCards: readonly string[],
+  nowMs: number,
+): TokenView[] {
+  const hidden = new Set(hiddenCards);
+  const tokens: TokenView[] = [];
+  for (const account of snapshot.accounts) {
+    const cardId = cpaCardId(account.id);
+    if (hidden.has(cardId)) continue;
+    const reading = snapshot.quotas[account.id];
+    const rows = (reading?.windows ?? []).map((window) =>
+      cpaRowView(account.id, window, preferences, nowMs),
+    );
+    const rings: RingView[] = rows.flatMap((row) =>
+      row.percent === undefined
+        ? []
+        : [
+            {
+              rowId: row.rowId,
+              label: row.label,
+              percent: row.percent,
+              severity: row.severity,
+              valueText: row.valueText,
+              ...(row.countdown === undefined ? {} : { countdown: row.countdown }),
+            },
+          ],
+    );
+    const details: DetailView[] = [
+      ...rings.map(toDetail),
+      ...cpaResetsRow(account.id, reading, nowMs).map((row) => ({
+        rowId: row.rowId,
+        label: row.label,
+        valueText: row.valueText,
+        severity: row.severity,
+      })),
+      ...(reading === undefined
+        ? [
+            {
+              rowId: `${cardId}|none`,
+              label: "Quota",
+              valueText: "No reading yet",
+              severity: "healthy" as const,
+            },
+          ]
+        : []),
+    ];
+    const label = `CPA · ${account.email}`;
+    tokens.push({
+      key: cardId,
+      providerId: CPA_LOGO_PROVIDER_ID,
+      providerLabel: label,
+      logoKey: logoFor(CPA_LOGO_PROVIDER_ID),
+      rings,
+      details,
+      ariaLabel:
+        rings.length === 0
+          ? `${label}: ${details[0]?.valueText ?? "open quota"}`
+          : `${label}: ${rings.map((ring) => `${ring.label} ${formatPercent(ring.percent)}`).join(", ")}`,
+      severity: worstSeverity(rings),
     });
   }
   return tokens;

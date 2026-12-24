@@ -13,6 +13,7 @@
 import type {
   AnalyticsDimension,
   HomeSnapshot,
+  QuotaSnapshot,
   SettingsSnapshot,
 } from "../../contracts/dashboard.js";
 import { pluralize } from "../../ui/format.js";
@@ -44,6 +45,7 @@ import {
   activityEmptyNote,
   activityItems,
   type CardView,
+  cpaCards,
   type GroupItem,
   groupItems,
   groupRows,
@@ -94,12 +96,6 @@ const TAB_ITEMS: UiSegmentedItem[] = PANEL_TABS.map((tab) => ({
   label: TAB_LABELS[tab],
 }));
 
-const RANGE_ITEMS: UiSegmentedItem[] = DASHBOARD_RANGES.map((range) => ({
-  id: range,
-  icon: "outline-rotate-clockwise",
-  label: RANGE_TITLES[range],
-}));
-
 const DIMENSION_ITEMS: UiSegmentedItem[] = ANALYTICS_DIMENSIONS.map((dimension) => ({
   id: dimension,
   icon: dimension === "provider" ? "globe" : "models",
@@ -135,7 +131,7 @@ const PANEL_ROW_ID = Object.freeze({
 
 const TOP: UiBoxProps = Object.freeze<UiBoxProps>({ gap: 0, grow: 1 });
 const HEAD: UiBoxProps = Object.freeze<UiBoxProps>({ gap: 6, pad: 10, pb: 4 });
-const RANGE_BAR: UiBoxProps = Object.freeze<UiBoxProps>({ px: 10, pb: 6 });
+const RANGE_BAR: UiBoxProps = Object.freeze<UiBoxProps>({ px: 10, pb: 6, wrap: true });
 const ROW_MARK: UiIconProps = Object.freeze<UiIconProps>({ size: 14, color: "icon-base" });
 const CARD_MARK: UiIconProps = Object.freeze<UiIconProps>({ size: 16, color: "icon-base" });
 const DETAIL_LINE: UiBoxProps = Object.freeze<UiBoxProps>({ gap: 8, align: "center" });
@@ -263,16 +259,18 @@ function quotaSection(
   surface: Surface,
   view: View,
   narrow: boolean,
-  data: HomeSnapshot,
+  data: QuotaSnapshot,
   version: string,
 ): UiNode {
   const settings = surface.reads.settings.data();
-  const cards = quotaCards(
-    data,
-    preferencesOf(settings),
-    settings?.visibility.hiddenCards ?? [],
-    settings?.visibility.hiddenRows ?? [],
-  );
+  const preferences = preferencesOf(settings);
+  const hiddenCards = settings?.visibility.hiddenCards ?? [];
+  const cpa = surface.reads.cpa.data();
+  // CPA is optional: a failed read (no plugin, nothing answering) draws no card.
+  const cards = [
+    ...quotaCards(data, preferences, hiddenCards, settings?.visibility.hiddenRows ?? []),
+    ...(cpa === undefined ? [] : cpaCards(cpa, preferences, hiddenCards, Date.now())),
+  ];
   if (cards.length === 0) {
     return ui.col(MESSAGE, [
       ui.text("No provider is reporting quota yet.", TITLE),
@@ -964,9 +962,17 @@ function activityItemNode(surface: Surface, view: View, item: ActivityItem): UiN
 
 /* The panel itself --------------------------------------------------------- */
 
+// The analytics service deliberately leaves home.providers empty. Cards and
+// visibility share the header's quota read, including its failure and version.
+function panelRead(surface: Surface) {
+  return surface.state.tab === "quota" || surface.state.tab === "settings"
+    ? surface.reads.quota
+    : surface.reads.home;
+}
+
 function statusLine(surface: Surface, view: View): UiNode | null {
-  const home = surface.reads.home;
-  const failure = home.failure();
+  const read = panelRead(surface);
+  const failure = read.failure();
   if (failure !== undefined) {
     return ui.row(MESSAGE, { key: "status" }, [
       ui.icon("circle-exclamation", ROW_MARK, { tone: "warning" }),
@@ -976,8 +982,7 @@ function statusLine(surface: Surface, view: View): UiNode | null {
   }
   // A read still in flight is the loader's to announce: it carries the same
   // words with `role="status"`, and a second copy here would say them twice.
-  if (home.data() === undefined) return null;
-  if (home.data()?.stale === true) {
+  if (read.data()?.stale === true) {
     return ui.text("Showing the last answer; a refresh did not land.", NOTE);
   }
   return null;
@@ -1047,7 +1052,6 @@ function masthead(surface: Surface, view: View): UiNode {
 function body(surface: Surface, view: View, narrow: boolean, version: string): UiNode {
   const status = statusLine(surface, view);
   const settings = surface.reads.settings.data();
-  const data = surface.reads.home.data();
   const tab = surface.state.tab;
 
   // The visibility tab needs the settings file, not the quota answer, so it
@@ -1070,21 +1074,28 @@ function body(surface: Surface, view: View, narrow: boolean, version: string): U
     return analyticsSection(surface, view, version);
   }
   if (tab === "models") return rankingSection(surface, view, version);
-  if (data === undefined) {
-    return ui.col(SECTION, [
-      status,
-      surface.reads.home.failure() === undefined
-        ? ui.loader({ key: "loading", role: "status", label: "Reading quota…" })
-        : null,
-    ]);
+  if (tab === "quota") {
+    const quota = surface.reads.quota.data();
+    if (quota !== undefined)
+      return ui.col(STACK, [status, quotaSection(surface, view, narrow, quota, version)]);
+  } else {
+    const home = surface.reads.home.data();
+    if (home !== undefined)
+      return ui.col(STACK, [
+        status,
+        usageSection(usageView(home.usage, dateLabelOf(surface)), version),
+      ]);
   }
-  if (tab === "usage") {
-    return ui.col(STACK, [
-      status,
-      usageSection(usageView(data.usage, dateLabelOf(surface)), version),
-    ]);
-  }
-  return ui.col(STACK, [status, quotaSection(surface, view, narrow, data, version)]);
+  return ui.col(SECTION, [
+    status,
+    panelRead(surface).failure() === undefined
+      ? ui.loader({
+          key: "loading",
+          role: "status",
+          label: tab === "quota" ? "Reading quota…" : "Reading usage…",
+        })
+      : null,
+  ]);
 }
 
 /**
@@ -1099,7 +1110,7 @@ function body(surface: Surface, view: View, narrow: boolean, version: string): U
  * requests), so leaving one out cannot start work either.
  *
  * The split, level by level:
- * - every body opens with the status line, which is the home answer's;
+ * - the status line follows the same read as the active tab;
  * - the Quota cards draw the visibility lists the settings answer carries, and
  *   the Settings body is that answer;
  * - Analytics at the project list draws its grouped answer and the projects the
@@ -1111,9 +1122,10 @@ export function panelVersion(surface: Surface, narrow: boolean): string {
   const state = surface.state;
   const drilldown = state.drilldown;
   const reads = surface.reads;
-  const parts: string[] = [reads.home.version()];
+  const parts: string[] = [panelRead(surface).version()];
   if (state.tab === "settings" || state.tab === "quota") {
     parts.push(reads.settings.version());
+    if (state.tab === "quota") parts.push(reads.cpa.version());
   } else if (state.tab === "analytics") {
     if (drilldown.level === "session") {
       if (drilldown.sessionId !== undefined) {
@@ -1148,8 +1160,10 @@ export function panelVersion(surface: Surface, narrow: boolean): string {
 }
 
 export function renderPanel(surface: Surface, view: View, props: PanelProps): UiNode {
-  surface.reads.home.ensure();
+  panelRead(surface).ensure();
   surface.reads.settings.ensure();
+  // CPA rows sit on the Quota tab only; no other tab asks for them.
+  if (surface.state.tab === "quota") surface.reads.cpa.ensure();
 
   const narrow = props.placement === "mobile" || props.width < 340;
   const version = panelVersion(surface, narrow);
@@ -1158,17 +1172,19 @@ export function renderPanel(surface: Surface, view: View, props: PanelProps): Ui
     masthead(surface, view),
     surface.state.tab === "settings"
       ? null
-      : ui.row(RANGE_BAR, [
-          ui.segmented({
-            key: "range",
-            items: RANGE_ITEMS,
-            value: surface.state.range,
-            onChange: view.Handler((event) => {
-              const range = DASHBOARD_RANGES.find((candidate) => candidate === event.value);
-              if (range !== undefined) surface.setRange(range);
+      : ui.row(
+          RANGE_BAR,
+          DASHBOARD_RANGES.map((range) =>
+            ui.button({
+              key: range,
+              text: RANGE_TITLES[range],
+              size: "small",
+              pressed: surface.state.range === range,
+              variant: surface.state.range === range ? "neutral" : "ghost",
+              onPress: view.Handler(() => surface.setRange(range)),
             }),
-          }),
-        ]),
+          ),
+        ),
     ui.col(PANEL_BODY, { key: `body-${surface.state.tab}` }, [
       view.Memo(`panel-${surface.state.tab}`, version, () => body(surface, view, narrow, version)),
     ]),

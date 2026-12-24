@@ -20,7 +20,7 @@ import {
   percentModeRow,
   visibilityList,
 } from "./controls.js";
-import { HINT, LINE, MESSAGE, NOTE, SECTION, STACK, SUBTITLE, TITLE } from "./design.js";
+import { HINT, LINE, MESSAGE, NOTE, SECTION, STACK, TITLE } from "./design.js";
 import { SETTINGS_PAGE_ID, type Surface } from "./surface.js";
 
 const ui: UiLibrary = require("@opencode/ui");
@@ -32,7 +32,8 @@ const ROW_ID = {
   webDashboard: CONTROL_IDS.webDashboard,
 } as const;
 
-const BODY: UiBoxProps = Object.freeze<UiBoxProps>({ gap: 16, pad: 4, scrollY: true, grow: 1 });
+// Desktop supplies both the page header and the scroll viewport. Let it measure all rows.
+const BODY: UiBoxProps = Object.freeze<UiBoxProps>({ w: "full", pad: 4 });
 
 /**
  * The page's search entries. The first one is the page itself and carries the
@@ -176,7 +177,7 @@ function dashboardList(surface: Surface, view: View, settings: SettingsSnapshot)
 
 export function renderSettingsPage(surface: Surface, view: View): UiNode {
   surface.reads.settings.ensure();
-  surface.reads.home.ensure();
+  surface.reads.quota.ensure();
 
   const settings = surface.reads.settings.data();
   const failure = surface.reads.settings.failure();
@@ -185,19 +186,13 @@ export function renderSettingsPage(surface: Surface, view: View): UiNode {
   // reports it, so a second failure with a new reason has to rebuild the memo.
   // `SettingsPageProps.target` is not here on purpose — it names the entry the
   // host scrolls to, and the rows that carry those ids are already drawn.
-  const version = `${surface.reads.settings.version()}|${surface.reads.home.version()}|${
+  const version = `${surface.reads.settings.version()}|${surface.reads.quota.version()}|${
     surface.state.revision
   }|${write.status}|${write.message ?? ""}`;
 
   return ui.col(BODY, [
     view.Memo("settings-page", version, () => {
-      const parts: (UiNode | null)[] = [
-        ui.text("Quota & analytics", TITLE, { role: "heading" }),
-        ui.text(
-          "Quota cards, analytics and the web dashboard read one settings file. A change here lands in it.",
-          SUBTITLE,
-        ),
-      ];
+      const parts: (UiNode | null)[] = [];
       if (failure !== undefined) {
         parts.push(
           ui.row(MESSAGE, [

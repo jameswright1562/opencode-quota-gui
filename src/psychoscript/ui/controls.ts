@@ -183,8 +183,8 @@ export function visibilityList(
   note: string,
   sectionId: string = CONTROL_IDS.visibility,
 ): UiNode {
-  const home = surface.reads.home;
-  const snapshot = home.data();
+  const quota = surface.reads.quota;
+  const snapshot = quota.data();
   const cards =
     snapshot === undefined
       ? []
@@ -206,7 +206,7 @@ export function visibilityList(
           description: visibilitySummary(
             cards.length,
             shown,
-            home.failure(),
+            quota.failure(),
             snapshot === undefined,
           ),
         },

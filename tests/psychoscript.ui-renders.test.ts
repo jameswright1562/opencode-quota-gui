@@ -35,6 +35,7 @@ import type {
   SettingsSnapshot,
 } from "../src/contracts/dashboard.js";
 import type { UsageActivitySnapshot } from "../src/contracts/usage.js";
+import type { CpaSnapshot } from "../src/psychoscript/data/cpa.js";
 import { createServerEpoch } from "../src/psychoscript/data/epoch.js";
 import { createDataTokens } from "../src/psychoscript/data/tokens.js";
 import { createSurface } from "../src/psychoscript/ui/surface.js";
@@ -426,7 +427,10 @@ function createHarness(
   home: Partial<HomeSnapshot> = {},
   settings: Partial<SettingsSnapshot> = {},
   options: {
+    /** What the CPA plugin answers; absent means the plugin is not installed. */
+    readonly cpa?: CpaSnapshot;
     readonly failing?: readonly string[];
+    readonly quota?: Partial<QuotaSnapshot>;
     readonly routed?: string;
     readonly session?: Partial<SessionSnapshot>;
   } = {},
@@ -442,11 +446,11 @@ function createHarness(
   function answer(method: string, input: unknown): unknown {
     switch (method) {
       case "home":
-        return { ...HOME, ...home };
+        return { ...HOME, providers: { ...HOME.providers, cards: [] }, ...home };
       case "settings":
         return { ...SETTINGS, ...settings };
       case "quota":
-        return QUOTA;
+        return { ...QUOTA, ...options.quota };
       case "groups":
         return (input as { dimension?: string }).dimension === "model"
           ? GROUPS_MODEL
@@ -483,11 +487,27 @@ function createHarness(
     watch: () => Promise.resolve({ ok: true as const, data: { active: true } }),
     failure: () => undefined,
   };
+  const cpa = {
+    read() {
+      calls.push({ method: "cpa", input: undefined });
+      const settled = Promise.resolve(
+        options.cpa === undefined
+          ? {
+              ok: false as const,
+              error: { kind: "unreachable" as const, status: 0, message: "No CPA plugin." },
+            }
+          : { ok: true as const, data: options.cpa },
+      );
+      pending.push(settled);
+      return settled;
+    },
+  };
   const surface = createSurface({
     data: {
       tokens,
       epoch,
       reads,
+      cpa,
       viewers: {},
       notifications: {},
       onCacheObserver: () => () => {},
@@ -509,6 +529,8 @@ function createHarness(
       List: () => [],
       Open: () => [],
       Routed: () => (options.routed === undefined ? null : { id: options.routed }),
+      Changed: { Connect: () => ({ Disconnect: () => {} }) },
+      RoutedChanged: { Connect: () => ({ Disconnect: () => {} }) },
     },
     text: { Date: (ms: number, unit: string) => `${unit}:${ms}` },
     signal: {
@@ -654,6 +676,25 @@ const PANEL_PROPS = {
 /* The panel's loading state ------------------------------------------------- */
 
 describe("the panel while the first read is in flight", () => {
+  it("shows quota without requesting analytics and labels the range controls", async () => {
+    const harness = createHarness({}, {}, { failing: ["home"] });
+    const panel = await renderPanelSettled(harness);
+    expect(textsOf(panel)).toContain("Monthly");
+    expect(harness.countOf("quota")).toBe(1);
+    expect(harness.countOf("home")).toBe(0);
+    const labels = nodesOf(panel, "button").map((node) => (node.args[0] as UiButtonProps).text);
+    expect(labels).toEqual(expect.arrayContaining(["24 hours", "7 days", "30 days", "Lifetime"]));
+  });
+
+  it("offers retry when the quota read fails", async () => {
+    const harness = createHarness({}, {}, { failing: ["quota"] });
+    const panel = await renderPanelSettled(harness);
+    expect(nodesOf(panel, "loader")).toHaveLength(0);
+    expect(
+      nodesOf(panel, "button").some((node) => (node.args[0] as UiButtonProps).key === "retry"),
+    ).toBe(true);
+  });
+
   it("announces the read once, through the loader that already says so", () => {
     const harness = createHarness();
     // Nothing has settled: this is the frame the host draws while it waits.
@@ -662,6 +703,109 @@ describe("the panel while the first read is in flight", () => {
     expect(nodesOf(loading, "loader")).toHaveLength(1);
     // The status line adds no second copy of the sentence the loader carries.
     expect(textsOf(loading).filter((text) => text.includes("Reading quota"))).toEqual([]);
+  });
+});
+
+/* CPA accounts on the Quota tab --------------------------------------------- */
+
+const CPA: CpaSnapshot = {
+  accounts: [
+    { id: "acct-a", email: "a@example.com", planType: "plus" },
+    { id: "acct-b", email: "b@example.com", planType: "pro", disabled: "refresh failed" },
+  ],
+  quotas: {
+    "acct-a": {
+      ts: 1,
+      planType: "plus",
+      availableResets: 2,
+      resetCredits: [
+        { title: "Weekly reset", expiresAt: Date.now() + 3 * 3_600_000 + 30_000 },
+        { noExpiry: true },
+      ],
+      windows: [
+        { name: "primary", usedPercent: 25, resetsAt: Date.now() + 90 * 60_000 },
+        { name: "secondary", usedPercent: 95 },
+      ],
+    },
+  },
+};
+
+describe("CPA accounts on the Quota tab", () => {
+  it("draws one OpenAI-marked card per account with its windows", async () => {
+    const harness = createHarness({}, {}, { cpa: CPA });
+    const panel = await renderPanelSettled(harness);
+    const texts = textsOf(panel);
+    expect(texts).toEqual(expect.arrayContaining(["CPA", "5-hour quota", "Weekly quota"]));
+    expect(texts).toContain("plus · a@example.com");
+    expect(texts).toContain("pro · b@example.com · disabled");
+    expect(texts).toContain("No quota reading has been recorded yet.");
+    expect(texts).toContain("Resets");
+    expect(texts).toContain("2 available · expires in 3h 1m");
+    const openAiMarks = (tree: unknown) =>
+      nodesOf(tree, "icon").filter((node) => node.args[0] === "openai").length;
+    const withoutCpa = await renderPanelSettled(createHarness());
+    // The fixture already has its own OpenAI card; CPA adds one mark per account.
+    expect(openAiMarks(panel)).toBe(openAiMarks(withoutCpa) + 2);
+  });
+
+  it("shows a quota window as remaining or used, per the panel's preference", async () => {
+    const remaining = await renderPanelSettled(createHarness({}, {}, { cpa: CPA }));
+    expect(textsOf(remaining)).toEqual(expect.arrayContaining(["75% remaining", "5% remaining"]));
+  });
+
+  it("draws no CPA card, and no error, when the plugin is not there", async () => {
+    const panel = await renderPanelSettled(createHarness());
+    expect(textsOf(panel)).not.toContain("CPA");
+  });
+
+  it("does not ask CPA for anything while another tab is open", async () => {
+    const harness = createHarness({}, {}, { cpa: CPA });
+    harness.surface.selectTab("settings");
+    await renderPanelSettled(harness);
+    expect(harness.countOf("cpa")).toBe(0);
+  });
+
+  it("re-reads CPA on retry", async () => {
+    const harness = createHarness({}, {}, { cpa: CPA });
+    await renderPanelSettled(harness);
+    expect(harness.countOf("cpa")).toBe(1);
+    harness.surface.retry();
+    await renderPanelSettled(harness);
+    expect(harness.countOf("cpa")).toBe(2);
+  });
+});
+
+describe("CPA marks in the top bar", () => {
+  async function header(harness: ReturnType<typeof createHarness>) {
+    const props = { sessionId: "ses_1", compact: false, active: true } as never;
+    renderSessionHeader(harness.surface, harness.view, props);
+    await harness.settleReads();
+    return JSON.stringify(renderSessionHeader(harness.surface, harness.view, props));
+  }
+
+  it("always draws one mark per CPA account, named in its tooltip", async () => {
+    const text = await header(createHarness({}, {}, { cpa: CPA }));
+    expect(text).toContain("CPA · a@example.com");
+    expect(text).toContain("2 available · expires in 3h 1m");
+    // acct-b has no reading yet: it keeps its mark and says so.
+    expect(text).toContain("CPA · b@example.com");
+    expect(text).toContain("No reading yet");
+  });
+
+  it("draws no CPA mark, and no error, when the plugin is not there", async () => {
+    const text = await header(createHarness());
+    expect(text).not.toContain("CPA ·");
+  });
+
+  it("hides the mark of a hidden CPA card", async () => {
+    const harness = createHarness(
+      {},
+      { visibility: { hiddenCards: ["cpa:acct-a"], hiddenRows: [] } as never },
+      { cpa: CPA },
+    );
+    const text = await header(harness);
+    expect(text).not.toContain("a@example.com");
+    expect(text).toContain("b@example.com");
   });
 });
 
@@ -897,6 +1041,17 @@ describe("the composer pill", () => {
 /* Settings search ----------------------------------------------------------- */
 
 describe("the settings page's search entries", () => {
+  it("leaves scrolling and height measurement to the desktop settings page", () => {
+    const harness = createHarness();
+    const page = renderSettingsPage(
+      harness.surface,
+      harness.view,
+    ) as unknown as hostUi.RenderedNode;
+    expect(page.args[0]).toMatchObject({ w: "full" });
+    expect(page.args[0]).not.toHaveProperty("scrollY");
+    expect(page.args[0]).not.toHaveProperty("grow");
+  });
+
   /** Renders the page twice: once to ask for the reads, once with the answers. */
   async function render(harness: ReturnType<typeof createHarness>) {
     renderSettingsPage(harness.surface, harness.view);
@@ -916,7 +1071,11 @@ describe("the settings page's search entries", () => {
   });
 
   it("still carries the visibility entry when no provider card is listed", async () => {
-    const harness = createHarness({ providers: { ...HOME.providers, cards: [] } });
+    const harness = createHarness(
+      {},
+      {},
+      { quota: { providers: { ...QUOTA.providers, cards: [] } } },
+    );
     expectEveryEntryRevealed(await render(harness));
   });
 
@@ -947,7 +1106,7 @@ describe("the settings page's search entries", () => {
         (row) => (row.args[0] as { description?: string }).description ?? "",
       );
 
-    const failed = createHarness({}, {}, { failing: ["home"] });
+    const failed = createHarness({}, {}, { failing: ["quota"] });
     renderSettingsPage(failed.surface, failed.view);
     await failed.settleReads();
     // The quota read never answered: the list cannot know which cards exist.
@@ -955,7 +1114,11 @@ describe("the settings page's search entries", () => {
       "The quota read failed, so no provider card can be listed.",
     );
 
-    const empty = createHarness({ providers: { ...HOME.providers, cards: [] } });
+    const empty = createHarness(
+      {},
+      {},
+      { quota: { providers: { ...QUOTA.providers, cards: [] } } },
+    );
     renderSettingsPage(empty.surface, empty.view);
     await empty.settleReads();
     const descriptions = rowDescriptions(renderSettingsPage(empty.surface, empty.view));
