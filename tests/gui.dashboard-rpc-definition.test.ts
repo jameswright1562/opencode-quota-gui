@@ -78,6 +78,7 @@ describe("dashboard RPC definition", () => {
     expect(Object.keys(methods)).toEqual([
       "health",
       "diagnostics",
+      "embedDocument",
       "quota",
       "usage",
       "usageActivity",
@@ -85,6 +86,8 @@ describe("dashboard RPC definition", () => {
       "groups",
       "project",
       "session",
+      "analyticsRefresh",
+      "cacheObserverHistory",
       "settings",
       "saveSettings",
       "saveVisibility",
@@ -93,6 +96,7 @@ describe("dashboard RPC definition", () => {
       "openSettingsFile",
       "deleteImportedHistory",
       "watch",
+      "embedRead",
     ]);
     expect(Object.keys(DashboardRpc.events)).toEqual(["invalidated", "quotaNotification"]);
   });
@@ -109,6 +113,18 @@ describe("dashboard RPC definition", () => {
     expect(DashboardRpc.events.invalidated.schema["~standard"]).toEqual(
       expect.objectContaining({ version: 1, vendor: "opencode-quota-gui" }),
     );
+  });
+
+  it("takes a range or nothing for the forced analytics sync", async () => {
+    const { input, output } = methods.analyticsRefresh;
+    await expectAccepted(input, {});
+    await expectAccepted(input, { range: "30d" });
+    await expectAccepted(input, { range: "30d", manual: true });
+    for (const rejected of [{ range: "1y" }, { manual: "yes" }, { force: true }]) {
+      expect((await validate(input, rejected)).issues).toBeDefined();
+    }
+    await expectAccepted(output, { state: "running" });
+    expect((await validate(output, { state: "stale" })).issues).toBeDefined();
   });
 
   it("validates empty inputs", async () => {
@@ -199,6 +215,18 @@ describe("dashboard RPC definition", () => {
       methods.session.input,
       { sessionId: "" },
       "sessionId must be a non-empty resource id",
+    );
+
+    await expectAccepted(methods.cacheObserverHistory.input, { sessionId: "session-1" });
+    await expectRejected(
+      methods.cacheObserverHistory.input,
+      { sessionId: "" },
+      "sessionId must be a non-empty resource id",
+    );
+    await expectRejected(
+      methods.cacheObserverHistory.input,
+      { sessionId: "session-1", extra: true },
+      "input must contain only sessionId",
     );
   });
 
@@ -340,7 +368,13 @@ describe("dashboard RPC definition", () => {
     await expectRejected(
       methods.watch.input,
       { scope: "quota", attemptNonce: "nonce-quota", extra: true },
-      "input must contain only scope and attemptNonce",
+      "input must contain only scope, attemptNonce and lease",
+    );
+    await expectAccepted(methods.watch.input, { scope: "analytics", lease: true });
+    await expectRejected(
+      methods.watch.input,
+      { scope: "analytics", lease: false },
+      "lease must be true when given",
     );
     await expectRejected(methods.watch.output, { active: "yes" }, "output must report active");
   });

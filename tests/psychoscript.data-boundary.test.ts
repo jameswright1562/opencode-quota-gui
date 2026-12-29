@@ -126,7 +126,6 @@ describe("the Psychoscript data layer boundary", () => {
     expect(files).toEqual(
       expect.arrayContaining([
         "src/contracts/cache-observer.ts",
-        "src/contracts/collision-safe-key.ts",
         "src/contracts/dashboard.ts",
         "src/contracts/guards.ts",
         "src/psychoscript/data/events.ts",
@@ -137,13 +136,20 @@ describe("the Psychoscript data layer boundary", () => {
         "src/psychoscript/data/session.ts",
         "src/psychoscript/data/tokens.ts",
         "src/psychoscript/data/watch.ts",
+        // The shared 1.4.0 runtime and everything it reads: the window runs the
+        // same cache-observer lifecycle the server-side GUI does.
+        "src/psychoscript/data/cache-observer.ts",
+        "src/shared/cache-observer-ingestion.ts",
+        "src/shared/cache-observer-runtime.ts",
+        "src/shared/cache-observer.ts",
+        "src/shared/connection-state.ts",
         "src/shared/model-mismatch-notifications.ts",
         "src/shared/notification-id-gate.ts",
         "src/shared/quota-notification-delivery.ts",
         "src/shared/quota-notification-presenter.ts",
       ]),
     );
-    expect(everyImport.length).toBeGreaterThanOrEqual(16);
+    expect(everyImport.length).toBeGreaterThanOrEqual(22);
   });
 
   it("resolves every relative import it makes", () => {
@@ -198,8 +204,16 @@ describe("the Psychoscript data layer boundary", () => {
     const violations: string[] = [];
     for (const { file, source } of loaded) {
       const code = stripComments(source);
+      /**
+       * A quoted string is not a global: the dashboard's own fixed messages name
+       * the words its readers see ("Writes require application/json"), and a
+       * message reaching into `require` is a sentence, not a call.
+       */
+      const withoutStrings = code.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/gu, '""');
       for (const name of forbidden) {
-        if (new RegExp(`\\b${name}\\b`, "u").test(code)) violations.push(`${file} → ${name}`);
+        if (new RegExp(`\\b${name}\\b`, "u").test(withoutStrings)) {
+          violations.push(`${file} → ${name}`);
+        }
       }
       for (const name of domGlobals) {
         if (new RegExp(`\\b${name}\\s*[.[(]`, "u").test(code)) violations.push(`${file} → ${name}`);

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SettingsSnapshot } from "../src/contracts/dashboard.js";
 import {
   INVALIDATED_EVENT_TYPE,
+  PLUGIN_UPDATED_EVENT_TYPE,
   QUOTA_NOTIFICATION_EVENT_TYPE,
 } from "../src/psychoscript/data/events.js";
 import { createGuiData } from "../src/psychoscript/data/index.js";
@@ -91,10 +92,16 @@ function stubTaskHost(): TaskHost {
  * detector have to survive.
  */
 function createWindow(
-  options: { readonly settings?: () => SettingsSnapshot; readonly sessions?: SessionSource } = {},
+  options: {
+    readonly settings?: () => SettingsSnapshot;
+    readonly sessions?: SessionSource;
+    readonly servers?: ServersService;
+    readonly live?: boolean;
+  } = {},
 ) {
   const invalidated = createSignalHarness<[ServerEvent]>();
   const quota = createSignalHarness<[ServerEvent]>();
+  const pluginUpdated = createSignalHarness<[ServerEvent]>();
   const connected = createSignalHarness<[boolean]>();
   const focus = createSignalHarness<[boolean]>();
   const toast = { Show: vi.fn(() => ({ Dismiss: () => undefined })) };
@@ -109,16 +116,25 @@ function createWindow(
       readMethods.push(`${rpcId}/${method}`);
       if (method === "watch") return new Promise(() => undefined);
       if (method === "settings" && options.settings !== undefined) {
-        return Promise.resolve({ ok: true, status: 200, json: options.settings() });
+        // The route wraps the DTO in `{ output }` (packages/server/src/handlers/rpc.ts:10-18).
+        return Promise.resolve({ ok: true, status: 200, json: { output: options.settings() } });
       }
       return Promise.resolve({ ok: false, status: 0, error: "this test reads nothing" });
     }),
-    OnEvent: (prefix: string) =>
-      prefix === QUOTA_NOTIFICATION_EVENT_TYPE ? quota.signal : invalidated.signal,
+    OnEvent: (prefix: string) => {
+      if (prefix === QUOTA_NOTIFICATION_EVENT_TYPE) return quota.signal;
+      if (prefix === PLUGIN_UPDATED_EVENT_TYPE) return pluginUpdated.signal;
+      return invalidated.signal;
+    },
     Connected: connected.signal,
+    IsLive: () => options.live ?? true,
   };
 
   const sessions = options.sessions;
+  const servers = options.servers;
+  // The host's clock: `System.Now` is the cache observer runtime's only clock,
+  // and a fixed value keeps an estimate's deadlines out of the test's way.
+  const system = { Now: () => 1_700_000_000_000 };
   const ctx = {
     FocusChanged: focus.signal,
     GetService(name: string): unknown {
@@ -127,6 +143,8 @@ function createWindow(
       if (name === "Toast") return toast;
       if (name === "Notifications") return notifications;
       if (name === "Sessions" && sessions !== undefined) return sessions;
+      if (name === "Servers" && servers !== undefined) return servers;
+      if (name === "System") return system;
       throw new Error(`this window has no ${name} service`);
     },
   } as unknown as GuiContext;
@@ -135,6 +153,7 @@ function createWindow(
     ctx,
     invalidated,
     quota,
+    pluginUpdated,
     connected,
     focus,
     toast,
@@ -161,6 +180,38 @@ function observation(at: number) {
   });
 }
 
+/** Its completion: the route a comparison reads is the retained invocation's. */
+function endedObservation(sessionId: string, at: number) {
+  return serverEvent(INVALIDATED_EVENT_TYPE, {
+    topic: "cache.observer",
+    at,
+    cacheObserverEvent: {
+      type: "session.step.ended",
+      created: at + 100,
+      // The projected DTO carries no finish: the server gates on it before it
+      // publishes, so the contract's shape is exactly these three fields.
+      data: {
+        sessionID: sessionId,
+        assistantMessageID: `msg-${at}`,
+        tokens: { input: 10, cache: { read: 30, write: 0 } },
+      },
+    },
+  });
+}
+
+/** A live model-selection change, as the relay forwards it. */
+function selectionObservation(sessionId: string, providerID: string, id: string, at: number) {
+  return serverEvent(INVALIDATED_EVENT_TYPE, {
+    topic: "cache.observer",
+    at,
+    cacheObserverEvent: {
+      type: "session.metadata",
+      created: at,
+      data: { sessionID: sessionId, model: { providerID, id } },
+    },
+  });
+}
+
 /** A started step: the route the server observed for that session. */
 function routeObservation(sessionId: string, providerID: string, id: string, at: number) {
   return serverEvent(INVALIDATED_EVENT_TYPE, {
@@ -173,6 +224,7 @@ function routeObservation(sessionId: string, providerID: string, id: string, at:
         sessionID: sessionId,
         assistantMessageID: `msg-${at}`,
         model: { providerID, id },
+        started: at,
       },
     },
   });
@@ -210,6 +262,7 @@ function routedSessions(session: {
     source: {
       Routed: () => record,
       Open: () => (record === null ? [] : [record]),
+      Get: (sessionId: string) => (record?.id === sessionId ? record : null),
       Changed: changed.signal,
       RoutedChanged: routedChanged.signal,
     } as SessionSource,
@@ -277,22 +330,22 @@ describe("the window's data layer", () => {
     data.dispose();
   });
 
-  it("ends the holds, the signals and the focus source on dispose", () => {
+  it("ends the signals and the focus source on dispose, keeping one lease", () => {
     const task = stubTaskHost();
     const window = createWindow();
     const data = createGuiData(window.ctx);
 
-    // One acquisition for the window, one held viewer per scope.
-    expect(data.viewers.state("quota")).toBe("held");
-    expect(data.viewers.state("analytics")).toBe("held");
-    expect(task.spawned).toBe(2);
-    expect(window.readMethods.filter((method) => method.endsWith("/watch"))).toHaveLength(2);
+    // One leased viewer for the window, never a held request: the analytics
+    // lease answers at once, and no host task is spawned for it.
+    expect(data.viewers.failed()).toBe(false);
+    expect(task.spawned).toBe(0);
+    expect(window.readMethods.filter((method) => method.endsWith("/watch"))).toHaveLength(1);
 
     data.dispose();
 
-    // The requests are ended, not abandoned: no viewer outlives the window.
-    expect(task.cancelled).toHaveLength(2);
-    expect(data.viewers.state("quota")).toBe("released");
+    // Nothing is cancelled because nothing is held: the lease ends on the
+    // server by itself, and the window only stops renewing it.
+    expect(task.cancelled).toHaveLength(0);
     expect(window.invalidated.listeners()).toBe(0);
     expect(window.quota.listeners()).toBe(0);
     expect(window.connected.listeners()).toBe(0);
@@ -323,14 +376,111 @@ describe("the window's data layer", () => {
     expect(DATA_READ_TOPICS.map((topic) => data.tokens.count(topic))).toEqual([1, 1, 1, 1, 1, 1]);
     // The previous server's answers stop being drawable from here on.
     expect(data.epoch.current()).toBe(1);
-    // The holds in flight were replaced, not left polling the server it left.
-    expect(window.readMethods.filter((method) => method.endsWith("/watch"))).toHaveLength(4);
+    // The lease in flight is not replaced beside itself: one call, one host
+    // thread, until it answers. The switch's fresh attempt starts then.
+    expect(window.readMethods.filter((method) => method.endsWith("/watch"))).toHaveLength(1);
 
-    // The route is what was read, and the service behind the `servers`
-    // capability this manifest does not declare was never asked for: a lookup
-    // the host may refuse is not a detector.
+    // The route is what was read. `Servers` is asked once, for the connection's
+    // initial value, and the list's absence there costs only that value; the
+    // switch detection itself is the routed session's, as before.
     expect(window.lookups).toContain("Sessions");
-    expect(window.lookups).not.toContain("Servers");
+    expect(window.lookups.filter((name) => name === "Servers")).toHaveLength(1);
+
+    data.dispose();
+  });
+
+  it("reports the connection it opens on, from the live server and its list entry", () => {
+    stubTaskHost();
+    let state: ServerState = "ready";
+    const changed = createSignalHarness<[]>();
+    const servers = {
+      List: () => [{ key: "local", name: "Local", state, isLocal: true, current: true }],
+      Current: () => "local",
+      Health: () => null,
+      Connect: () => undefined,
+      Endpoint: () => null,
+      Changed: changed.signal,
+    } as unknown as ServersService;
+    const window = createWindow({ servers });
+    const data = createGuiData(window.ctx);
+
+    // The window opens on a ready server: the page is told so at its first
+    // handshake instead of drawing "Connecting…" until something drops.
+    expect(data.connected()).toBe(true);
+
+    const readings: boolean[] = [];
+    data.onConnectionReading((connected) => readings.push(connected));
+    state = "starting";
+    changed.emit();
+    expect(data.connected()).toBe(false);
+    // The page draws a value, not an edge: the new reading is reported to it.
+    expect(readings).toEqual([false]);
+
+    // The list's signal is the layer's to release with the rest.
+    expect(changed.listeners()).toBe(1);
+    data.dispose();
+    expect(changed.listeners()).toBe(0);
+  });
+
+  it("never reports a connection for an offline fixture", () => {
+    stubTaskHost();
+    const changed = createSignalHarness<[]>();
+    const servers = {
+      List: () => [{ key: "local", name: "Local", state: "ready", isLocal: true, current: true }],
+      Current: () => "local",
+      Health: () => null,
+      Connect: () => undefined,
+      Endpoint: () => null,
+      Changed: changed.signal,
+    } as unknown as ServersService;
+    const window = createWindow({ servers, live: false });
+    const data = createGuiData(window.ctx);
+
+    // `IsLive()` says this window works with an offline fixture: a ready list
+    // entry does not make that a connection.
+    expect(data.connected()).toBe(false);
+
+    data.dispose();
+  });
+
+  it("has the cache observer live in a window that opens on a running server", () => {
+    stubTaskHost();
+    const changed = createSignalHarness<[]>();
+    const servers = {
+      List: () => [{ key: "local", name: "Local", state: "ready", isLocal: true, current: true }],
+      Current: () => "local",
+      Health: () => null,
+      Connect: () => undefined,
+      Endpoint: () => null,
+      Changed: changed.signal,
+    } as unknown as ServersService;
+    const window = createWindow({ servers });
+    const data = createGuiData(window.ctx);
+
+    // Before it is live the observer reads no history, and the stream's first
+    // report only repeats the reading: it is no edge that could correct it.
+    expect(data.cacheObserver.runtime.transport().rpc).toBe("live");
+    window.connected.emit(true);
+    expect(data.cacheObserver.runtime.transport().rpc).toBe("live");
+
+    data.dispose();
+  });
+
+  it("re-reads every token and tells its listeners when the server reloads a plugin", () => {
+    stubTaskHost();
+    const window = createWindow();
+    const redraw = vi.fn();
+    const data = createGuiData(window.ctx, { redraw });
+    const listener = vi.fn();
+    data.onPluginUpdated(listener);
+
+    // A plugin reload leaves `Server.Connected` alone, so the server's own
+    // event is the only report: the layer re-reads everything on it.
+    window.pluginUpdated.emit(serverEvent(PLUGIN_UPDATED_EVENT_TYPE, {}));
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(DATA_READ_TOPICS.map((topic) => data.tokens.count(topic))).toEqual([1, 1, 1, 1, 1, 1]);
+    expect(redraw).toHaveBeenCalledTimes(1);
 
     data.dispose();
   });
@@ -350,17 +500,70 @@ describe("the window's data layer", () => {
     window.invalidated.emit(serverEvent(INVALIDATED_EVENT_TYPE, { topic: "quota.changed", at: 7 }));
     expect(redraw).toHaveBeenCalledTimes(1);
 
-    // A first `Connected` value is a baseline, not a recovery: the setup's own
-    // acquisition already covers it, so nothing is re-read and nothing draws.
-    window.connected.emit(true);
-    expect(redraw).toHaveBeenCalledTimes(1);
-
-    // A false-to-true transition re-reads every token, so it asks for exactly
-    // one frame, and only once the re-read is over.
-    window.connected.emit(false);
+    // A first `Connected` value is a baseline, not a recovery: nothing is
+    // re-read. But the topbar names the transport, and this value is what turns
+    // "Connecting…" into the state it landed on, so the frame that draws it is
+    // asked for exactly once.
     window.connected.emit(true);
     expect(redraw).toHaveBeenCalledTimes(2);
 
+    // A drop draws "Reconnecting…", a recovery clears it, and that recovery
+    // re-reads every token and asks for the frame that draws them: three frames
+    // for the pair — the drop, the recovery, and the answers.
+    window.connected.emit(false);
+    window.connected.emit(true);
+    expect(redraw).toHaveBeenCalledTimes(5);
+
+    data.dispose();
+  });
+
+  it("reports one gap and one reconnect to the cache observer per server drop", () => {
+    stubTaskHost();
+    // A routed session, because a gap is per watched session: the observer's
+    // interest is what a drop invalidates, and the layer keeps that interest on
+    // the session the window shows.
+    const window = createWindow({
+      sessions: routedSessions({ id: "s1", providerId: "openai", modelId: "gpt-5" }).source,
+    });
+    const data = createGuiData(window.ctx);
+    const gaps: string[] = [];
+    const releaseGaps = data.cacheObserver.runtime.subscribeGaps((sessionId) => {
+      gaps.push(sessionId);
+    });
+    // The runtime takes its reconnect seam as an option and exposes no
+    // subscription for it, so the report is counted where the layer makes it:
+    // `lifecycle.onReconnect` calls the adapter's `reconnected`, which is the
+    // one call that reaches the runtime's reconnect listeners. `spyOn` calls
+    // through, so the runtime still receives every report.
+    const reconnected = vi.spyOn(data.cacheObserver, "reconnected");
+
+    // A first `Connected` value is a baseline, not a gap.
+    window.connected.emit(true);
+    expect(gaps).toEqual([]);
+    expect(reconnected).not.toHaveBeenCalled();
+
+    // The drop: exactly one gap for the watched session, reported once.
+    window.connected.emit(false);
+    expect(gaps).toEqual(["s1"]);
+    expect(reconnected).not.toHaveBeenCalled();
+
+    // The host repeating the value is not another edge, so not another gap.
+    window.connected.emit(false);
+    expect(gaps).toEqual(["s1"]);
+
+    // Recovery is one reconnect for the one drop, and no further gap.
+    window.connected.emit(true);
+    expect(gaps).toEqual(["s1"]);
+    expect(reconnected).toHaveBeenCalledOnce();
+
+    // A second drop is its own gap and its own reconnect: the seam is per drop,
+    // not once per window.
+    window.connected.emit(false);
+    expect(gaps).toEqual(["s1", "s1"]);
+    window.connected.emit(true);
+    expect(reconnected).toHaveBeenCalledTimes(2);
+
+    releaseGaps();
     data.dispose();
   });
 
@@ -415,38 +618,57 @@ describe("the window's data layer", () => {
     data.dispose();
   });
 
-  it("raises a model-mismatch notice from a routed session, once, and never with the toast policy off", async () => {
+  it("raises one notice for a model change in the routed session, and none while the policy is off", async () => {
     stubTaskHost();
     const window = createWindow({
       settings: () => settingsSnapshot(true),
       sessions: routedSessions({ id: "s1", providerId: "openai", modelId: "gpt-5" }).source,
     });
     const data = createGuiData(window.ctx);
+    // The routed session is watched by the layer's observer, and its baseline
+    // read lands before anything is compared.
+    await vi.waitFor(() =>
+      expect(data.cacheObserver.runtime.metadata("s1")?.model?.id).toBe("gpt-5"),
+    );
     // The window's own settings read answers the toast policy; waiting on the
     // same seam is what orders this test after it, not a tick count.
     await data.reads.read("settings");
 
     window.focus.emit(true);
+    // The route the server observed, and its completion: the comparison reads
+    // the retained invocation's route.
     window.invalidated.emit(routeObservation("s1", "anthropic", "claude-cache", 5));
-    expect(window.toast.Show).toHaveBeenCalledTimes(1);
-    expect(window.notifications.Notify).not.toHaveBeenCalled();
+    window.invalidated.emit(endedObservation("s1", 5));
+    // A route observation alone is not a change — only the session's own model
+    // selection is, which is the 1.4.0 rule.
+    expect(window.toast.Show).not.toHaveBeenCalled();
 
-    // The same pair of models is the same transition, so a second step is silent.
-    window.invalidated.emit(routeObservation("s1", "anthropic", "claude-cache", 6));
+    window.invalidated.emit(selectionObservation("s1", "openai", "gpt-5-mini", 6));
+    expect(window.toast.Show).toHaveBeenCalledTimes(1);
+
+    // The same selection again is not another change.
+    window.invalidated.emit(selectionObservation("s1", "openai", "gpt-5-mini", 7));
     expect(window.toast.Show).toHaveBeenCalledTimes(1);
 
     data.dispose();
 
-    // The same observation in a window whose policy is off raises nothing.
+    // The same change in a window whose policy is off raises no toast.
     const quiet = createWindow({
       settings: () => settingsSnapshot(false),
       sessions: routedSessions({ id: "s1", providerId: "openai", modelId: "gpt-5" }).source,
     });
     const quietData = createGuiData(quiet.ctx);
+    await vi.waitFor(() =>
+      expect(quietData.cacheObserver.runtime.metadata("s1")?.model?.id).toBe("gpt-5"),
+    );
     await quietData.reads.read("settings");
     quiet.focus.emit(true);
     quiet.invalidated.emit(routeObservation("s1", "anthropic", "claude-cache", 5));
+    quiet.invalidated.emit(endedObservation("s1", 5));
+    quiet.invalidated.emit(selectionObservation("s1", "openai", "gpt-5-mini", 6));
     expect(quiet.toast.Show).not.toHaveBeenCalled();
+    // A focused window with the preference off stays quiet; the host's
+    // notification service is for a window that is not in front.
     expect(quiet.notifications.Notify).not.toHaveBeenCalled();
 
     quietData.dispose();
@@ -464,19 +686,22 @@ describe("the window's data layer", () => {
       sessions: sessions.source,
     });
     const data = createGuiData(window.ctx);
+    await vi.waitFor(() =>
+      expect(data.cacheObserver.runtime.metadata("s1")?.model?.id).toBe("gpt-5"),
+    );
     await data.reads.read("settings");
     const settingsReads = () =>
       window.readMethods.filter((method) => method.endsWith("/settings")).length;
     const before = settingsReads();
 
     window.focus.emit(true);
-    // The session's own model is the one the server dispatched: no mismatch,
-    // so this first observation settles the verdict on `matched`.
-    window.invalidated.emit(routeObservation("s1", "openai", "gpt-5", 4));
+    window.invalidated.emit(routeObservation("s1", "anthropic", "claude-cache", 5));
+    window.invalidated.emit(endedObservation("s1", 5));
+    window.invalidated.emit(selectionObservation("s1", "openai", "gpt-5-mini", 6));
     expect(window.toast.Show).not.toHaveBeenCalled();
 
     // The user routes back to the app's own server, where the policy is on.
-    // Only the switch tells the verdict to read it again: the value the other
+    // Only the switch tells the layer to read it again: the value the other
     // server's settings gave would otherwise silence this session's toast.
     policy = true;
     sessions.moveTo("local");
@@ -485,19 +710,21 @@ describe("the window's data layer", () => {
     // applied, rather than guessing at a tick count.
     await data.reads.read("settings");
 
-    window.invalidated.emit(routeObservation("s1", "anthropic", "claude-cache", 5));
+    window.invalidated.emit(selectionObservation("s1", "openai", "gpt-5-nano", 8));
     expect(window.toast.Show).toHaveBeenCalledTimes(1);
 
     data.dispose();
   });
 
-  it("keeps a mismatch verdict out of the way of a window whose host has no sessions", () => {
+  it("raises no notice from a window whose host has no sessions", () => {
     stubTaskHost();
     const window = createWindow();
     const data = createGuiData(window.ctx);
 
     window.focus.emit(true);
-    window.invalidated.emit(routeObservation("s1", "anthropic", "claude-cache", 5));
+    // Nothing is routed, so nothing is watched: a selection change for any
+    // session is not this window's.
+    window.invalidated.emit(selectionObservation("s1", "openai", "gpt-5-mini", 6));
 
     expect(window.toast.Show).not.toHaveBeenCalled();
     expect(window.notifications.Notify).not.toHaveBeenCalled();

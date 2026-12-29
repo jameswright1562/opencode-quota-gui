@@ -15,7 +15,9 @@ decisions that led there, not as a description of the current tree.
 ## D17 — Drop the Web surface in v1.5.0
 
 Stage: 1.5.0 release
-Status: accepted, not implemented; v1.4.0 ships the surface unchanged
+Status: withdrawn by the owner on 2026-12-22. The browser dashboard stays as it
+is, as a fallback for users who have trouble with the new Desktop client. The
+text below records the original decision
 Problem: The browser dashboard is carried alongside the Native panel. What does
 that second surface cost to hold at the same standard as the first?
 Evidence: The UI is not duplicated. `src/native` imports `src/ui` 41 times,
@@ -61,6 +63,8 @@ Reversible: No at the release boundary - a host that loses its only UI cannot
 recover by configuration. Reintroducing a browser surface in a later release
 remains possible.
 Owner review: approved by owner, 2026-12-01
+
+Note, 2026-12-22: 1.5.0 keeps the browser dashboard. It is deprecated and still shipped in 1.5.0, and its removal moves to a later release. The decision above stands; only the release that carries it out changed.
 
 ## D16 — Ring order follows the effective Quota row order
 
@@ -164,7 +168,7 @@ Owner review: accepted for manual UI acceptance
 
 ## D14 — Version-gated Web dashboard default
 
-Superseded from v1.5.0 — see D17.
+Still in force: D17, which would have superseded it, was withdrawn.
 
 Stage: 1.3.0 release
 Status: implemented
@@ -555,7 +559,7 @@ Owner review: review recommended
 
 ## D04 — Canonical opt-in Web transport
 
-Superseded from v1.5.0 — see D17.
+Still in force: D17, which would have superseded it, was withdrawn.
 
 Stage: 2
 Status: accepted

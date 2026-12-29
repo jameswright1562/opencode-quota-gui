@@ -35,14 +35,20 @@ const element =
 
 export const col = element("col");
 export const row = element("row");
+export const box = element("box");
+export const frame = element("frame");
+export const spacer = element("spacer");
+export const divider = element("divider");
 export const text = element("text");
 export const icon = element("icon");
 export const pill = element("pill");
 export const button = element("button");
+export const iconButton = element("iconButton");
 export const loader = element("loader");
 export const segmented = element("segmented");
 export const tooltip = element("tooltip");
 export const progressCircle = element("progressCircle");
+export const surface = element("surface");
 export const settingsList = element("settingsList");
 
 export function settingsRow(props: { readonly id?: string }, control?: unknown): RenderedNode {

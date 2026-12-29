@@ -2,16 +2,17 @@
  * The one seam every dashboard read goes through.
  *
  * `Server.RpcAsync` answers with a `ServerResponse`, not with data: it resolves
- * for a timeout, a refused connection and a server error alike. Unwrapping it
- * in one place is what keeps "there is no data" from ever being mistaken for
- * data — an `ok: false` answer and a 2xx answer with no JSON body are both
- * typed failures here, and a caller's success branch only ever holds decoded
- * JSON.
+ * for a timeout, a refused connection and a server error alike, and its `json`
+ * is the RPC route's `{ output }` envelope rather than the DTO
+ * (`../../contracts/rpc-response.ts`). Unwrapping it in one place is what keeps
+ * "there is no data" from ever being mistaken for data — an `ok: false` answer
+ * and a 2xx answer that is not the envelope are both typed failures here, and a
+ * caller's success branch only ever holds decoded JSON.
  *
  * The seam also owns the transport timing the RPC contract leaves to callers:
- * the four reads that aggregate history get a 180 s deadline, everything else
- * takes the host's default, and a held viewer gets the whole 300 s the contract
- * allows. Only a call that carried one of those deadlines can end as a deadline:
+ * the four reads that aggregate history get a 180 s deadline, settings, health
+ * and the writes 15 s, everything else takes the host's default, and a held
+ * viewer gets the whole 300 s the contract allows. Only a call that carried one of those deadlines can end as a deadline:
  * a status-0 answer to a call we gave no `timeout` is reported as no transport,
  * whatever sentence the host put in `error`.
  *
@@ -20,6 +21,12 @@
  * reads again.
  */
 import { DASHBOARD_RPC_ID } from "../../contracts/dashboard.js";
+import {
+  EMBED_HEAVY_METHODS,
+  EMBED_LONG_WRITE_METHODS,
+  EMBED_PROMPT_METHODS,
+} from "../../contracts/embed-read.js";
+import { decodeRpcOutput } from "../../contracts/rpc-response.js";
 
 /** Every method the dashboard RPC definition registers. */
 export type DataReadMethod =
@@ -32,6 +39,7 @@ export type DataReadMethod =
   | "groups"
   | "project"
   | "session"
+  | "analyticsRefresh"
   | "settings"
   | "saveSettings"
   | "saveVisibility"
@@ -39,19 +47,25 @@ export type DataReadMethod =
   | "importApply"
   | "openSettingsFile"
   | "deleteImportedHistory"
-  | "watch";
+  | "watch"
+  /**
+   * One session's newest eligible cache-observer invocation. The server walks
+   * `message.list` for it, so no window ever pages.
+   */
+  | "cacheObserverHistory";
 
 /** The scopes the server polls for while a window holds a viewer. */
 export type ViewScope = "quota" | "analytics";
 
 /**
  * The reads that aggregate history on the server. They outlive the host's
- * ordinary RPC deadline often enough that the client asks for its own.
+ * ordinary RPC deadline often enough that the client asks for its own, and the
+ * relay runs only a couple of them at once (see `../embed/relay.ts`).
  */
-const HEAVY_READS: readonly DataReadMethod[] = ["usage", "usageActivity", "home", "groups"];
+export const HEAVY_READS: readonly DataReadMethod[] = EMBED_HEAVY_METHODS;
 const HEAVY_READ_TIMEOUT_SECONDS = 180;
-/** A held viewer's deadline: the longest the contract allows. */
-export const WATCH_TIMEOUT_SECONDS = 300;
+
+const PROMPT_TIMEOUT_SECONDS = 15;
 
 export type ReadFailureKind =
   /** The request's own deadline expired: nothing answered in time. */
@@ -60,7 +74,7 @@ export type ReadFailureKind =
   | "unreachable"
   /** The server answered with a non-2xx status. */
   | "rejected"
-  /** The server answered 2xx with no JSON body, so there is nothing to present. */
+  /** The server answered 2xx without the RPC's `{ output }` envelope, so there is nothing to present. */
   | "malformed";
 
 export interface ReadFailure {
@@ -82,7 +96,14 @@ export interface ReadOptions {
 
 export interface WatchInput {
   readonly scope: ViewScope;
-  readonly attemptNonce: string;
+  /**
+   * Correlates the source cutover snapshot on the server. It is sent when a
+   * lease is (re)acquired, never on a plain renewal: the snapshot belongs to
+   * the attempt, not to every tick.
+   */
+  readonly attemptNonce?: string;
+  /** Leases the viewer: the server answers at once and releases it later. */
+  readonly lease?: true;
 }
 
 export interface DashboardReads {
@@ -92,7 +113,7 @@ export interface DashboardReads {
     input?: unknown,
     options?: ReadOptions,
   ): Promise<ReadOutcome<Result>>;
-  /** Holds one scoped viewer until the server or the deadline releases it. */
+  /** Leases one scoped viewer for a while; it answers at once. */
   watch(input: WatchInput): Promise<ReadOutcome<{ readonly active: boolean }>>;
   /** The method's last failure, cleared by its next success. */
   failure(method: DataReadMethod): ReadFailure | undefined;
@@ -124,11 +145,23 @@ export function errorMessage(error: unknown): string | undefined {
   return undefined;
 }
 
-function requestOptions(
+/**
+ * The transport options one method's call carries.
+ *
+ * Exported because the embedded dashboard's relay sends the same methods
+ * through the same host call (`../embed/relay.ts`): the deadlines belong to the
+ * method, not to the caller, so both callers read them from here rather than
+ * keeping a second table that could drift.
+ */
+export function requestOptions(
   method: DataReadMethod,
   options: ReadOptions | undefined,
 ): { directory?: string; timeout?: number } | undefined {
-  const timeout = HEAVY_READS.includes(method) ? HEAVY_READ_TIMEOUT_SECONDS : undefined;
+  const timeout = [...HEAVY_READS, ...EMBED_LONG_WRITE_METHODS].includes(method)
+    ? HEAVY_READ_TIMEOUT_SECONDS
+    : (EMBED_PROMPT_METHODS as readonly DataReadMethod[]).includes(method)
+      ? PROMPT_TIMEOUT_SECONDS
+      : undefined;
   const directory = options?.directory;
   if (directory === undefined && timeout === undefined) return undefined;
   return {
@@ -156,31 +189,35 @@ function classify(
 ): ReadFailure {
   const sent =
     typeof response.error === "string" && response.error.length > 0 ? response.error : undefined;
-  if (response.ok !== true) {
-    if (response.status === 0) {
-      return {
-        kind: deadline ? "timeout" : "unreachable",
-        status: 0,
-        message: sent ?? `${readEndpoint(method)}: no answer`,
-      };
-    }
+  if (response.status === 0) {
     return {
-      kind: "rejected",
-      status: response.status,
-      message: sent ?? `${readEndpoint(method)}: HTTP ${response.status}`,
+      kind: deadline ? "timeout" : "unreachable",
+      status: 0,
+      message: sent ?? `${readEndpoint(method)}: no answer`,
     };
   }
-  // A 2xx with no JSON body carries nothing to present; it is a failure, not
-  // an empty result.
   return {
-    kind: "malformed",
+    kind: "rejected",
     status: response.status,
-    message: `${readEndpoint(method)}: the answer carried no JSON body`,
+    message: sent ?? `${readEndpoint(method)}: HTTP ${response.status}`,
   };
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+/**
+ * What a 2xx answer that is not the RPC's `{ output }` envelope means: nothing
+ * to present.
+ *
+ * The route doubles as its own absence of output — `{}` is an undefined
+ * return — and any other body is not this route's answer at all. A dashboard
+ * read always has a DTO, so both are failures here, never empty data
+ * (`../../contracts/rpc-response.ts`).
+ */
+function unexplained(method: DataReadMethod, status: number): ReadFailure {
+  return {
+    kind: "malformed",
+    status,
+    message: `${readEndpoint(method)}: the answer carried no RPC output`,
+  };
 }
 
 export function createDashboardReads(request: DashboardRpcRequest): DashboardReads {
@@ -206,24 +243,17 @@ export function createDashboardReads(request: DashboardRpcRequest): DashboardRea
       return { ok: false, error: failure };
     }
 
-    // Desktop can return the HTTP Rpc.Output envelope or an already decoded result.
-    const body = response.json;
-    const data = record(body) && "output" in body ? body.output : body;
-    if (response.ok === true && data !== null && data !== undefined) {
-      if (
-        method === "settings" &&
-        (!record(data) || !record(data.values) || !record(data.visibility))
-      ) {
-        const failure: ReadFailure = {
-          kind: "malformed",
-          status: response.status,
-          message: `${readEndpoint(method)}: invalid settings snapshot`,
-        };
-        failures.set(method, failure);
-        return { ok: false, error: failure };
+    if (response.ok === true) {
+      // The envelope, not its body: `{ output: X }` carries X, and `{}` carries
+      // no output at all.
+      const decoded = decodeRpcOutput(response.json);
+      if (decoded.kind === "output") {
+        failures.delete(method);
+        return { ok: true, data: decoded.output };
       }
-      failures.delete(method);
-      return { ok: true, data };
+      const failure = unexplained(method, response.status);
+      failures.set(method, failure);
+      return { ok: false, error: failure };
     }
 
     const failure = classify(method, response, options?.timeout !== undefined);
@@ -249,8 +279,12 @@ export function createDashboardReads(request: DashboardRpcRequest): DashboardRea
     async watch(input: WatchInput): Promise<ReadOutcome<{ readonly active: boolean }>> {
       const outcome = await call(
         "watch",
-        { scope: input.scope, attemptNonce: input.attemptNonce },
-        { timeout: WATCH_TIMEOUT_SECONDS },
+        {
+          scope: input.scope,
+          ...(input.attemptNonce === undefined ? {} : { attemptNonce: input.attemptNonce }),
+          ...(input.lease === undefined ? {} : { lease: input.lease }),
+        },
+        undefined,
       );
       // `=== false`, not `!outcome.ok`: the Psychoscript project is not
       // strict, and only an explicit comparison narrows the outcome's unions.

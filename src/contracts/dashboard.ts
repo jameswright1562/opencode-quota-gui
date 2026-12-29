@@ -278,6 +278,21 @@ export interface Bucket {
   tokens: CostedTokens;
 }
 
+/**
+ * One entry of a payload's zone-offset table.
+ *
+ * From `fromMs` until the next entry, `timeZone`'s offset from UTC is
+ * `offsetSeconds`, so `ms + offsetSeconds * 1000` read as UTC gives the zone's
+ * wall clock. The table exists because the Psychoscript window VM has no
+ * `Intl`: a client there cannot resolve a zone name, but it can add a number.
+ * A transition the span contains is its own entry, which is what makes a
+ * 23/25-hour local day format correctly on both sides of it.
+ */
+export interface UtcOffsetSpan {
+  fromMs: number;
+  offsetSeconds: number;
+}
+
 export interface Usage {
   range: RangeKey;
   window: RangeWindow;
@@ -288,6 +303,14 @@ export interface Usage {
    * zone rather than its own.
    */
   timeZone: string;
+  /**
+   * Additive: the zone's offsets across the instants this payload dates, so a
+   * client without `Intl` can put every one of them on the host's calendar.
+   * Sorted by `fromMs`; every earlier instant takes the first entry and every
+   * later one the last. Absent on a server older than this field, where a
+   * client falls back to the window's own offset.
+   */
+  utcOffsets?: UtcOffsetSpan[];
   buckets: Bucket[];
   totals: CostedTokens;
   stepCount: number;
@@ -421,6 +444,8 @@ export interface AnalyticsGroupSnapshot {
   window: RangeWindow;
   bucketUnit: BucketUnit;
   timeZone: string;
+  /** Additive: the zone's offsets across this answer's bucket boundaries. See `Usage`. */
+  utcOffsets?: UtcOffsetSpan[];
   /** Echo of the applied query filter; absent for an unfiltered query. */
   filter?: AnalyticsGroupFilter;
   /** Range bucket boundaries; every series bucket aligns by index. */
@@ -454,6 +479,13 @@ export interface QuotaCardRow {
   metric?: AccountingMetric;
   percentRemaining?: number;
   percentUsed?: number;
+  /**
+   * Share of the row's quota window elapsed at mapping time, 0–100 (additive).
+   * The even-use mark sits here on a used bar and at `100 - pacePercent` on a
+   * remaining bar. Absent unless the row is a percent row with a trustworthy
+   * window and a reset inside it.
+   */
+  pacePercent?: number;
   quantity?: { decimal: string; unit: AccountingUnit };
   value?: string;
   booleanValue?: boolean;
@@ -651,7 +683,29 @@ export interface AnalyticsRangeReader {
   project(projectId: string, range: RangeKey): Promise<ProjectSnapshot>;
   session(sessionId: string): Promise<SessionSnapshot>;
   groups(query: AnalyticsGroupQuery): Promise<AnalyticsGroupSnapshot>;
-  refresh(): Promise<void>;
+  /**
+   * Forced sync. With `range` (an analytics page asking) it covers that range
+   * too and rejects when a batch failed.
+   */
+  refresh(range?: RangeKey): Promise<void>;
+}
+
+/**
+ * A page's question about the forced analytics sync. With `range` it starts one,
+ * or joins the one already running; without, it only asks how it stands.
+ */
+export interface AnalyticsRefreshInput {
+  range?: RangeKey;
+  /** A person asked: the back-off after a failed sync does not apply. */
+  manual?: boolean;
+}
+
+/**
+ * How the server's one forced sync stands. `idle` means this server has run
+ * none, so a sync asked for earlier is lost (a plugin reload), not done.
+ */
+export interface AnalyticsRefreshStatus {
+  state: "idle" | "running" | "done" | "failed";
 }
 
 /**
@@ -663,6 +717,11 @@ export interface QuotaSnapshot {
   stale: boolean;
   /** Host zone used to format `polledAtMs` and quota reset timestamps. */
   timeZone: string;
+  /**
+   * Additive: the zone's offsets across this answer's poll time, its reset and
+   * expiry instants, and the phase changes it names. See `Usage`.
+   */
+  utcOffsets?: UtcOffsetSpan[];
   providers: HomeSnapshot["providers"];
   /**
    * Additive live peak/off-peak status for every temporal-capable provider.
@@ -789,6 +848,8 @@ export interface SessionSnapshot {
   focusSessionId: string;
   /** Host zone used to format every step/compaction timestamp. */
   timeZone: string;
+  /** Additive: the zone's offsets across every instant this answer dates. See `Usage`. */
+  utcOffsets?: UtcOffsetSpan[];
   /** Owning project of the focus session; the explicit parent crumb above session ancestors. */
   projectId: string;
   projectName: string;

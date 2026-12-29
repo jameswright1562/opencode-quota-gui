@@ -8,6 +8,7 @@ import type {
   JsonValue,
   SettingsSnapshot,
 } from "../../contracts/dashboard";
+import { AUTO_RESUME_SUPPORTED_PROVIDERS } from "../../contracts/provider-auto-resume";
 import { orderRowsByPreference } from "../../contracts/row-order";
 import {
   effectiveHiddenRowIds,
@@ -86,6 +87,29 @@ function importedHistorySummary(label: string, result: DeleteImportedHistoryResu
 }
 
 /**
+ * The providers auto-resume can read, as marks under its help sentence.
+ *
+ * The ids are the registration metadata's, mirrored in the contract because
+ * this layer cannot import it; a provider with no artwork gets the neutral
+ * mark from `ProviderLogo`. The trigger is focusable, so the tooltip opens on
+ * keyboard focus as well as hover.
+ */
+function AutoResumeProviderLogos(): JSX.Element {
+  return (
+    <span class="qg-provider-logos">
+      <For each={AUTO_RESUME_SUPPORTED_PROVIDERS}>
+        {(provider) => (
+          <Tooltip value={provider.label} triggerTabIndex={0} class="qg-provider-logos__item">
+            <span class="sr-only">{provider.label}</span>
+            <ProviderLogo providerId={provider.id} />
+          </Tooltip>
+        )}
+      </For>
+    </span>
+  );
+}
+
+/**
  * Settings (design spec §5.4, §7, §10; R14, R15).
  *
  * Grouped fields with inline validation, an inherited-source note per key, and
@@ -100,7 +124,8 @@ export function SettingsView(props: {
   toaster: Toaster;
   catalog: VisibilityCatalog;
   temporal?: TemporalStatusSnapshot;
-  onReload: () => Promise<void>;
+  /** Re-reads the file; resolves whether the fresh payload was applied. */
+  onReload: () => Promise<boolean>;
   /**
    * Exposes the canonical `dashboard.enabled` switch. Web deliberately hides it
    * — the listener it stops is the one serving that page — while a native host
@@ -118,6 +143,11 @@ export function SettingsView(props: {
 }): JSX.Element {
   const [draft, setDraft] = createSignal<SettingsDraft>(initialDraft(props.snapshot.revision));
   const [busy, setBusy] = createSignal(false);
+  const [saving, setSaving] = createSignal(false);
+  /** Why the last save failed; stays until the next edit, save or discard. */
+  const [saveError, setSaveError] = createSignal<string>();
+  /** A conflict whose re-read failed: the draft's revision is known to be old. */
+  let revisionUnknown = false;
   const [thresholdText, setThresholdText] = createSignal<string>();
   const [cooldownText, setCooldownText] = createSignal<string>();
   const [preview, setPreview] = createSignal<ImportPreview | undefined>(undefined);
@@ -210,6 +240,17 @@ export function SettingsView(props: {
   const dirty = createMemo(() =>
     dirtyKeys(draft(), props.snapshot.values, props.snapshot.writable),
   );
+
+  // A later read that holds every edit (the unanswered write did land) ends the error.
+  createEffect(
+    on(
+      () => props.snapshot,
+      () => {
+        if (dirty().length === 0) setSaveError(undefined);
+      },
+      { defer: true },
+    ),
+  );
   const errors = createMemo(() =>
     fieldErrors(draft(), [...editableFields(), ...nativeAlertFields()]),
   );
@@ -221,46 +262,85 @@ export function SettingsView(props: {
     settingProvenanceNote(props.snapshot, key);
 
   function edit(key: string, value: JsonValue | undefined): void {
+    setSaveError(undefined);
     setDraft((current) => ({ ...current, edits: { ...current.edits, [key]: value } }));
   }
 
   function discard(): void {
+    setSaveError(undefined);
     setDraft(initialDraft(props.snapshot.revision));
     setProviderText(providerSelection(props.snapshot.values.enabledProviders).ids.join(", "));
   }
 
-  async function save(): Promise<void> {
-    const patch = toPatch(draft(), dirty());
-    if (Object.keys(patch).length === 0) return;
-    setBusy(true);
+  const CHANGED_ELSEWHERE =
+    "Settings changed elsewhere. Your edits were kept — review them against the latest file.";
+
+  /** The fresh file already holds the edits: nothing is left to write. */
+  function saved(): void {
+    setDraft(initialDraft(props.snapshot.revision));
+    props.toaster.push("success", "Global settings saved.");
+  }
+
+  /** A toast that passes, and a line in the save bar that stays. */
+  function failSave(message: string): void {
+    setSaveError(message);
+    props.toaster.push("error", message);
+  }
+
+  async function write(resent: boolean): Promise<void> {
+    const revision = draft().revision;
     try {
       const result = await props.client.saveSettings({
-        patch,
-        expectedRevision: draft().revision,
+        patch: toPatch(draft(), dirty()),
+        expectedRevision: revision,
       });
       setDraft(applyWriteResult(result));
       props.toaster.push("success", "Global settings saved.");
       await props.onReload();
     } catch (error) {
+      // The reply may be what was lost, so the file is asked before anything else.
+      const read = await props.onReload();
+      if (read && dirty().length === 0) return saved();
       if (isConfigChangedError(error)) {
-        props.toaster.push(
-          "error",
-          "Settings changed elsewhere. Your edits were kept — review them against the latest file.",
-        );
-        await props.onReload();
-        // A successful reload has already moved the draft to the fresh revision
-        // through the reconciliation effect above; if the reload failed the
-        // draft still names the old revision, so flag the conflict instead of
-        // pretending the file it will be checked against is current.
-        setDraft((current) =>
-          dirtyKeys(current, props.snapshot.values, props.snapshot.writable).length === 0
-            ? current
-            : applyConflict(current, props.snapshot.revision),
-        );
-      } else {
-        props.toaster.push("error", describeError(error));
+        if (!read) {
+          revisionUnknown = true;
+          failSave(
+            "Settings changed elsewhere, but the latest file could not be read. Your edits were kept.",
+          );
+          return;
+        }
+        setDraft((current) => applyConflict(current, props.snapshot.revision));
+        failSave(CHANGED_ELSEWHERE);
+        return;
       }
+      if (read && !resent && props.snapshot.revision === revision) return write(true);
+      failSave(describeError(error));
+    }
+  }
+
+  async function save(): Promise<void> {
+    if (dirty().length === 0) return;
+    setSaveError(undefined);
+    setBusy(true);
+    setSaving(true);
+    try {
+      if (revisionUnknown) {
+        const old = draft().revision;
+        if (!(await props.onReload())) {
+          failSave("The latest settings file could not be read. Your edits were kept.");
+          return;
+        }
+        revisionUnknown = false;
+        // The file moved on unseen: the user reviews it before anything is written.
+        if (props.snapshot.revision !== old) {
+          if (dirty().length === 0) return saved();
+          failSave(CHANGED_ELSEWHERE);
+          return;
+        }
+      }
+      await write(false);
     } finally {
+      setSaving(false);
       setBusy(false);
     }
   }
@@ -1417,6 +1497,9 @@ export function SettingsView(props: {
                                   <span class="qg-field__label">{field.label}</span>
                                   <span class="qg-field__meta">
                                     <Show when={field.help}>{(help) => <span>{help()}</span>}</Show>
+                                    <Show when={field.key === "autoResumeOnQuotaRecovery"}>
+                                      <AutoResumeProviderLogos />
+                                    </Show>
                                     <Show when={sourceNote(field.key)}>
                                       {(note) => <span>{note()}</span>}
                                     </Show>
@@ -1543,6 +1626,13 @@ export function SettingsView(props: {
             <span> · settings changed elsewhere — your edits are kept</span>
           </Show>
         </span>
+        <Show when={saveError()}>
+          {(message) => (
+            <span class="qg-field__error" role="alert">
+              {message()}
+            </span>
+          )}
+        </Show>
         <div class="qg-field__control">
           <Button
             variant="ghost-muted"
@@ -1563,7 +1653,7 @@ export function SettingsView(props: {
             }
             onClick={() => void save()}
           >
-            Save
+            {saving() ? "Saving…" : "Save"}
           </Button>
         </div>
       </div>

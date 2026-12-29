@@ -95,6 +95,8 @@ interface PendingRequest {
   resolve: (response: AnalyticsWorkerResponse) => void;
   reject: (error: AnalyticsReadError) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** Restarts the budget: the worker just proved it is alive and syncing. */
+  rearm?: () => void;
 }
 
 /**
@@ -116,7 +118,7 @@ function coalescedCommandKey(command: AnalyticsWorkerRequest["command"]): string
     case "activity":
       return `activity\u0000${JSON.stringify(command.query)}`;
     case "refresh":
-      return "refresh";
+      return `refresh\u0000${command.range ?? ""}`;
     default:
       return undefined;
   }
@@ -163,6 +165,10 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
   let nextRequestId = 1;
   let upkeepActive = 0;
   let upkeepWaitTimer: ReturnType<typeof setTimeout> | undefined;
+  let syncing = false;
+  let syncingWaitTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Forced refreshes not yet settled; they run beside the queue. */
+  let refreshesOut = 0;
   const pending = new Map<number, PendingRequest>();
   /**
    * In-flight reads keyed by command identity. Identical reads from reconnect
@@ -194,6 +200,16 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
     pending.clear();
   }
 
+  function notifyListeners(): void {
+    for (const listener of Array.from(listeners)) {
+      try {
+        listener();
+      } catch {
+        // A subscriber failure never breaks the bridge.
+      }
+    }
+  }
+
   function backoffMs(): number {
     const exponent = Math.max(0, failures - 1);
     return Math.min(MAX_RETRY_DELAY_MS, retryBaseMs * 2 ** exponent);
@@ -213,6 +229,7 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
   function retire(instance: AnalyticsWorkerLike | undefined, code: "unavailable" | "closed"): void {
     cancelIdleRetire();
     resetUpkeep();
+    resetSyncing();
     if (instance !== undefined) {
       retiredInstances.add(instance);
       if (worker === instance) {
@@ -247,17 +264,18 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
       if (typeof value !== "object" || value === null) return;
       const record = value as Record<string, unknown>;
       if (record.type === "analytics-generation") {
-        for (const listener of Array.from(listeners)) {
-          try {
-            listener();
-          } catch {
-            // A subscriber failure never breaks the bridge.
-          }
-        }
+        notifyListeners();
         return;
       }
       if (record.type === "analytics-upkeep") {
         setUpkeepActive(record.active === true);
+        return;
+      }
+      if (record.type === "analytics-syncing") {
+        // A long healthy sync announces every batch. Whatever is out, the
+        // refresh or a read waiting on it, is bounded per batch, not in total.
+        for (const entry of pending.values()) entry.rearm?.();
+        setSyncingActive(record.active === true);
         return;
       }
       const response = value as AnalyticsWorkerResponse;
@@ -297,24 +315,34 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
     const id = nextRequestId;
     nextRequestId += 1;
     return new Promise<AnalyticsWorkerResponse>((resolve, reject) => {
-      const timer = setTimeout(
-        () => {
-          pending.delete(id);
-          // A timed-out worker may still be alive but stuck (for example a
-          // deterministic OOM loop). Retire it so the next call starts clean.
-          if (!graceful) retire(instance, "unavailable");
-          reject(new AnalyticsReadError("timeout"));
-        },
-        graceful ? 2_500 : requestTimeoutMs,
-      );
-      const unref = (timer as { unref?: () => void }).unref;
-      if (typeof unref === "function") unref.call(timer);
-      pending.set(id, { resolve, reject, timer });
+      const arm = (): ReturnType<typeof setTimeout> => {
+        const timer = setTimeout(
+          () => {
+            pending.delete(id);
+            // A timed-out worker may still be alive but stuck (for example a
+            // deterministic OOM loop). Retire it so the next call starts clean.
+            if (!graceful) retire(instance, "unavailable");
+            reject(new AnalyticsReadError("timeout"));
+          },
+          graceful ? 2_500 : requestTimeoutMs,
+        );
+        const unref = (timer as { unref?: () => void }).unref;
+        if (typeof unref === "function") unref.call(timer);
+        return timer;
+      };
+      const entry: PendingRequest = { resolve, reject, timer: arm() };
+      if (!graceful) {
+        entry.rearm = () => {
+          clearTimeout(entry.timer);
+          entry.timer = arm();
+        };
+      }
+      pending.set(id, entry);
       try {
         instance.postMessage({ id, command } satisfies AnalyticsWorkerRequest);
       } catch {
         pending.delete(id);
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
         if (!graceful) retire(instance, "unavailable");
         reject(new AnalyticsReadError("unavailable"));
       }
@@ -447,7 +475,57 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
     pump();
   }
 
+  function clearSyncingWait(): void {
+    if (syncingWaitTimer === undefined) return;
+    clearTimeout(syncingWaitTimer);
+    syncingWaitTimer = undefined;
+  }
+
+  function resetSyncing(): void {
+    clearSyncingWait();
+    syncing = false;
+  }
+
+  /**
+   * Track a running index sync. Its synchronous SQLite reads block the worker
+   * thread, so idle retirement (and the shorter upkeep cap) must not end it
+   * while it runs. The request budget bounds a sync that never reports back:
+   * that worker is retired as unavailable, and the usual backoff applies.
+   */
+  function setSyncingActive(active: boolean): void {
+    if (active) {
+      syncing = true;
+      cancelIdleRetire();
+      // Every batch announcement re-arms the same cap: one slow batch is
+      // bounded, while a healthy multi-batch drain is not mistaken for a hang.
+      clearSyncingWait();
+      const instance = worker;
+      syncingWaitTimer = setTimeout(() => {
+        syncingWaitTimer = undefined;
+        syncing = false;
+        if (instance !== undefined && worker === instance) {
+          retire(instance, "unavailable");
+          // The terminated worker cannot send the engine's failed-batch
+          // signal, so imitate that single generation notification: a card
+          // waiting on the sync re-derives once, and the backoff bounds it.
+          notifyListeners();
+          // Like a request timeout, a capped sync frees queued work for the
+          // next worker instead of leaving it waiting for another caller.
+          pump();
+        }
+      }, requestTimeoutMs);
+      // SAFETY: the host Node timer owns `unref`; the browser/DOM timer shape
+      // simply omits it, which the optional call tolerates.
+      (syncingWaitTimer as { unref?: () => void }).unref?.();
+      return;
+    }
+    syncing = false;
+    clearSyncingWait();
+    pump();
+  }
+
   function retireWhenIdle(instance: AnalyticsWorkerLike): void {
+    if (syncing) return;
     if (upkeepActive > 0) return;
     if (idleRetireMs === 0) {
       drainIdleWorker(instance);
@@ -461,7 +539,9 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
         running ||
         queue.length > 0 ||
         pending.size > 0 ||
+        syncing ||
         upkeepActive > 0 ||
+        refreshesOut > 0 ||
         draining ||
         worker !== instance
       ) {
@@ -478,7 +558,10 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
     if (running || closed) return;
     if (queue.length === 0) {
       const instance = worker;
-      if (instance && !draining && pending.size === 0) retireWhenIdle(instance);
+      // `refreshesOut` covers a refresh still waiting for its worker.
+      if (instance && !draining && pending.size === 0 && refreshesOut === 0) {
+        retireWhenIdle(instance);
+      }
       return;
     }
     cancelIdleRetire();
@@ -491,6 +574,31 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
       if (queue.length > 0) pump();
       else setImmediate(pump);
     });
+  }
+
+  async function exchange<TResult>(command: AnalyticsWorkerRequest["command"]): Promise<TResult> {
+    const instance = await ensureWorker();
+    if (closed) throw new AnalyticsReadError("closed");
+    if (retiredInstances.has(instance)) throw new AnalyticsReadError("unavailable");
+    const response = await send(instance, command);
+    if (!response.ok) throw new AnalyticsReadError(response.error.code);
+    return response.result as TResult;
+  }
+
+  /**
+   * A forced refresh can take minutes and the engine answers reads meanwhile, so
+   * it is sent at once instead of holding the one-job queue.
+   */
+  async function besideQueue<TResult>(
+    command: AnalyticsWorkerRequest["command"],
+  ): Promise<TResult> {
+    refreshesOut += 1;
+    try {
+      return await exchange<TResult>(command);
+    } finally {
+      refreshesOut -= 1;
+      if (!closed) setImmediate(pump);
+    }
   }
 
   async function call<TResult>(
@@ -513,26 +621,18 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
       }
     }
 
-    const request = new Promise<TResult>((resolve, reject) => {
-      queue.push({
-        key,
-        background,
-        reject,
-        run: async () => {
-          try {
-            const instance = await ensureWorker();
-            if (closed) throw new AnalyticsReadError("closed");
-            if (retiredInstances.has(instance)) throw new AnalyticsReadError("unavailable");
-            const response = await send(instance, command);
-            if (!response.ok) throw new AnalyticsReadError(response.error.code);
-            resolve(response.result as TResult);
-          } catch (error) {
-            reject(error);
-          }
-        },
-      });
-      queueMicrotask(pump);
-    });
+    const request =
+      command.kind === "refresh"
+        ? besideQueue<TResult>(command)
+        : new Promise<TResult>((resolve, reject) => {
+            queue.push({
+              key,
+              background,
+              reject,
+              run: () => exchange<TResult>(command).then(resolve, reject),
+            });
+            queueMicrotask(pump);
+          });
 
     if (key !== undefined) {
       inFlightReads.set(key, request);
@@ -560,7 +660,7 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
     groups: (query) => call({ kind: "groups", query }),
     activity: (query: UsageActivityQuery): Promise<UsageActivityResult> =>
       call({ kind: "activity", query }),
-    refresh: () => call<void>({ kind: "refresh" }),
+    refresh: (range) => call<void>({ kind: "refresh", ...(range ? { range } : {}) }),
     stats: () => call({ kind: "stats" }),
     gc: () => call({ kind: "gc" }),
     subscribe(listener) {
@@ -572,6 +672,7 @@ export function createAnalyticsBridge(options: AnalyticsBridgeOptions = {}): Ana
       closed = true;
       cancelIdleRetire();
       resetUpkeep();
+      resetSyncing();
       for (const job of queue.splice(0)) job.reject(new AnalyticsReadError("closed"));
       if (draining) await draining;
       const instance = worker;

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createServerEpoch } from "../src/psychoscript/data/epoch.js";
-import { startDataLifecycle } from "../src/psychoscript/data/lifecycle.js";
+import { type SessionEdge, startDataLifecycle } from "../src/psychoscript/data/lifecycle.js";
 import { createDataTokens, DATA_READ_TOPICS } from "../src/psychoscript/data/tokens.js";
 import { createSignalHarness } from "./helpers/psychoscript-signals.js";
 
@@ -23,7 +23,13 @@ import { createSignalHarness } from "./helpers/psychoscript-signals.js";
  * would be testing a detector the shipped window cannot install.
  */
 
-function createRig(anyFailed: () => boolean = () => false) {
+function createRig(
+  anyFailed: () => boolean = () => false,
+  options: {
+    readonly currentConnection?: () => boolean | undefined;
+    readonly serverChanged?: SessionEdge;
+  } = {},
+) {
   const tokens = createDataTokens();
   const epoch = createServerEpoch();
   const reset = vi.fn();
@@ -46,6 +52,10 @@ function createRig(anyFailed: () => boolean = () => false) {
     viewers: { reacquire, failed },
     epoch,
     onReread,
+    ...(options.currentConnection === undefined
+      ? {}
+      : { currentConnection: options.currentConnection }),
+    ...(options.serverChanged === undefined ? {} : { serverChanged: options.serverChanged }),
   });
 
   return {
@@ -93,6 +103,75 @@ describe("the data lifecycle", () => {
     expect(rig.reacquire).not.toHaveBeenCalled();
   });
 
+  it("seeds the connection reading before the stream reports a value", () => {
+    const rig = createRig(() => false, { currentConnection: () => true });
+    const edges = vi.fn();
+    rig.lifecycle.onConnection(edges);
+
+    // The window opens while the server is live: the reading is already true,
+    // so the panel does not draw "Connecting…" for a connection that exists.
+    expect(rig.lifecycle.connected()).toBe(true);
+    // A reading is not an edge: no gap, no re-read, no listener call.
+    expect(edges).not.toHaveBeenCalled();
+    expect(rig.counts()).toEqual([0, 0, 0, 0, 0, 0]);
+  });
+
+  it("reports a seed refresh as a reading, not as an edge", () => {
+    let current: boolean | undefined = false;
+    const serverChanged = createSignalHarness<[]>();
+    const rig = createRig(() => false, {
+      currentConnection: () => current,
+      serverChanged: serverChanged.signal,
+    });
+    const edges: boolean[] = [];
+    const readings: boolean[] = [];
+    rig.lifecycle.onConnection((connected) => edges.push(connected));
+    rig.lifecycle.onConnectionReading((connected) => readings.push(connected));
+
+    // The server finishes starting before the event stream reports anything:
+    // a page drawing the connection must be told, or it stays on
+    // "Connecting…", but no gap or re-read follows from a reading.
+    current = true;
+    serverChanged.emit();
+
+    expect(readings).toEqual([true]);
+    expect(edges).toEqual([]);
+    expect(rig.lifecycle.connected()).toBe(true);
+    expect(rig.counts()).toEqual([0, 0, 0, 0, 0, 0]);
+
+    rig.lifecycle.dispose();
+    current = false;
+    serverChanged.emit();
+    expect(readings).toEqual([true]);
+  });
+
+  it("refreshes the seed on the server list's edge until the stream reports", () => {
+    let current: boolean | undefined = false;
+    const serverChanged = createSignalHarness<[]>();
+    const rig = createRig(() => false, {
+      currentConnection: () => current,
+      serverChanged: serverChanged.signal,
+    });
+    const edges: boolean[] = [];
+    rig.lifecycle.onConnection((connected) => edges.push(connected));
+
+    // The server was still starting when the window opened.
+    expect(rig.lifecycle.connected()).toBe(false);
+    current = true;
+    serverChanged.emit();
+    expect(rig.lifecycle.connected()).toBe(true);
+    // Still a reading: no edge is announced for it.
+    expect(edges).toEqual([]);
+
+    // Once the stream reports, it is the truth: the list cannot overwrite it.
+    rig.connected(false);
+    expect(edges).toEqual([false]);
+    current = true;
+    serverChanged.emit();
+    expect(rig.lifecycle.connected()).toBe(false);
+    expect(edges).toEqual([false]);
+  });
+
   it("retries the viewers when a scope failed before the first connection value", () => {
     const rig = createRig(() => true);
     rig.connected(true);
@@ -136,6 +215,56 @@ describe("the data lifecycle", () => {
     expect(rig.reset).toHaveBeenCalledTimes(2);
     expect(rig.reacquire).toHaveBeenCalledTimes(2);
     expect(rig.onReread).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports exactly one gap and one recovery per drop, and no edge for a repeat", () => {
+    const rig = createRig();
+    const edges: boolean[] = [];
+    const reconnects = vi.fn();
+    rig.lifecycle.onConnection((connected) => edges.push(connected));
+    rig.lifecycle.onReconnect(reconnects);
+
+    // The first value is the window's baseline: it is an edge like any other,
+    // and not a reconnection.
+    rig.connected(true);
+    expect(edges).toEqual([true]);
+    expect(reconnects).not.toHaveBeenCalled();
+    // The reconnect generation is the reading the topbar's stale rule keeps:
+    // a baseline does not move it.
+    expect(rig.lifecycle.reconnectEpoch()).toBe(0);
+
+    // A drop is one edge even when the host repeats the value, and the recovery
+    // is one edge plus one reconnection.
+    rig.connected(false);
+    rig.connected(false);
+    rig.connected(true);
+    expect(edges).toEqual([true, false, true]);
+    expect(reconnects).toHaveBeenCalledTimes(1);
+    expect(rig.lifecycle.reconnectEpoch()).toBe(1);
+
+    // A second drop recovers on its own: nothing is carried over.
+    rig.connected(false);
+    rig.connected(true);
+    expect(edges).toEqual([true, false, true, false, true]);
+    expect(reconnects).toHaveBeenCalledTimes(2);
+    expect(rig.lifecycle.reconnectEpoch()).toBe(2);
+
+    // A listener that joined late asks again; the layer never replays a value.
+    const late = vi.fn();
+    rig.lifecycle.onConnection(late);
+    expect(late).not.toHaveBeenCalled();
+  });
+
+  it("stops reporting connection edges once it is disposed", () => {
+    const rig = createRig();
+    const edges = vi.fn();
+    rig.lifecycle.onConnection(edges);
+    rig.connected(false);
+    expect(edges).toHaveBeenCalledTimes(1);
+
+    rig.lifecycle.dispose();
+    rig.connected(true);
+    expect(edges).toHaveBeenCalledTimes(1);
   });
 
   it("bumps every token when the routed session moves to another server", () => {
@@ -225,6 +354,35 @@ describe("the data lifecycle", () => {
     expect(reacquire).toHaveBeenCalledTimes(2);
     withdrawn.dispose();
     expect(route.listeners()).toBe(0);
+  });
+
+  it("reports a server switch only after the epoch moved, and only for a new server", () => {
+    const route = createRoute("local");
+    const epoch = createServerEpoch();
+    const lifecycle = startDataLifecycle({
+      connection: { onConnected: () => () => undefined },
+      tokens: createDataTokens(),
+      notifications: { reset: () => undefined },
+      viewers: { reacquire: () => undefined, failed: () => false },
+      epoch,
+      server: route.source,
+    });
+    const seen: number[] = [];
+    lifecycle.onServerSwitch(() => {
+      seen.push(epoch.current());
+    });
+
+    // The same server's record change is no switch.
+    route.changed.emit();
+    expect(seen).toEqual([]);
+
+    route.moveTo("remote-a");
+    route.routedChanged.emit();
+    // The listener runs when the epoch has already moved: its re-reads are the
+    // new server's.
+    expect(seen).toEqual([1]);
+
+    lifecycle.dispose();
   });
 
   it("re-reads on an explicit retry without forgetting notification identities", () => {

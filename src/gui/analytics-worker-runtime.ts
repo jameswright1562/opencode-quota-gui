@@ -48,6 +48,7 @@ export function createAnalyticsWorkerRuntime(
   options: {
     createEngine?: (init: AnalyticsInitOptions) => AnalyticsEngine;
     onGeneration?: (generation: number) => void;
+    onSyncing?: (active: boolean) => void;
   } = {},
 ): AnalyticsWorkerRuntime {
   const createEngine =
@@ -59,6 +60,7 @@ export function createAnalyticsWorkerRuntime(
           ? {}
           : { refreshIntervalMs: init.refreshIntervalMs }),
         ...(options.onGeneration === undefined ? {} : { onGeneration: options.onGeneration }),
+        ...(options.onSyncing === undefined ? {} : { onSyncing: options.onSyncing }),
       }));
 
   let engine: AnalyticsEngine | undefined;
@@ -104,7 +106,10 @@ export function createAnalyticsWorkerRuntime(
       return await engine.activity(command.query);
     }
     if (command.kind === "refresh") {
-      await engine.refresh();
+      if (command.range !== undefined && !isRangeKey(command.range)) {
+        throw new AnalyticsReadError("bad-request");
+      }
+      await engine.refresh(command.range);
       return undefined;
     }
     if (command.kind === "stats") {

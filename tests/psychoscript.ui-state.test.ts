@@ -7,17 +7,10 @@ import { createSurfaceReads } from "../src/psychoscript/ui/state.js";
 /**
  * The reads a panel and a pill share.
  *
- * Two properties are pinned here, and neither is visible from a render:
- *
- * - A read belongs to the server that answered it. An answer that a switch
- *   overtook is dropped instead of drawn, so a server that rejects or is
- *   unreachable leaves the tab reading or failed rather than showing the server
- *   it replaced.
- * - The per-key cache cannot thrash. Every composer pill asks for its own
- *   session on every frame, so a cache that dropped one entry per frame would
- *   re-create it in the next frame, request it again and settle it again — a
- *   poll by another name. Three ids in one frame therefore cost three requests
- *   once, and none after.
+ * One property is pinned here, and it is not visible from a render: a read
+ * belongs to the server that answered it. An answer that a switch overtook is
+ * dropped instead of drawn, so a server that rejects or is unreachable leaves
+ * the view reading or failed rather than showing the server it replaced.
  *
  * Nothing here waits on time: a settle is a promise the test resolves, and a
  * frame is a call.
@@ -28,15 +21,21 @@ type Outcome = { ok: true; data: unknown } | { ok: false; error: unknown };
 /** The RPC seam, with every request held open until the test settles it. */
 function createReads() {
   const calls: { method: string; input: unknown }[] = [];
-  const held: { resolve(outcome: Outcome): void; promise: Promise<Outcome> }[] = [];
+  const held: {
+    resolve(outcome: Outcome): void;
+    reject(error: unknown): void;
+    promise: Promise<Outcome>;
+  }[] = [];
   const reads = {
     read(method: string, input?: unknown) {
       calls.push({ method, input });
       let resolve!: (outcome: Outcome) => void;
-      const promise = new Promise<Outcome>((settle) => {
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<Outcome>((settle, fail) => {
         resolve = settle;
+        reject = fail;
       });
-      held.push({ resolve, promise });
+      held.push({ resolve, reject, promise });
       return promise;
     },
     watch: () => Promise.resolve({ ok: true, data: { active: true } }),
@@ -49,9 +48,6 @@ function createReads() {
     countOf(method: string): number {
       return calls.filter((call) => call.method === method).length;
     },
-    forget(): void {
-      calls.length = 0;
-    },
     /** Settles the `index`th request ever made, and lets its continuation run. */
     async settle(index: number, data: unknown): Promise<void> {
       const entry = held[index];
@@ -60,13 +56,17 @@ function createReads() {
       // The read's own continuation is a `.then` on that promise.
       await Promise.resolve();
     },
-    async settleAll(data: unknown): Promise<void> {
-      const open = [...held];
-      held.length = 0;
-      for (const entry of open) {
-        entry.resolve({ ok: true, data });
-      }
-      for (const entry of open) await entry.promise;
+    /**
+     * Rejects the `index`th request ever made, and lets its continuation run.
+     *
+     * The read attaches its rejection handler when it starts, so the failure is
+     * observed there; the `catch` here is only so this helper can await the same
+     * promise without throwing itself.
+     */
+    async reject(index: number, error: unknown): Promise<void> {
+      const entry = held[index];
+      entry.reject(error);
+      await entry.promise.catch(() => undefined);
       await Promise.resolve();
     },
   };
@@ -76,30 +76,82 @@ function createRig() {
   const tokens = createDataTokens();
   const epoch = createServerEpoch();
   const readHost = createReads();
+  let reconnects = 0;
   let redraws = 0;
   const data = {
     tokens,
     epoch,
     reads: readHost.reads,
+    reconnectEpoch: () => reconnects,
   } as unknown as GuiData;
-  const reads = createSurfaceReads(
-    data,
-    () => {
-      redraws += 1;
-    },
-    () => "7d",
-  );
+  const reads = createSurfaceReads(data, () => {
+    redraws += 1;
+  });
   return {
     tokens,
     epoch,
     reads,
     readHost,
     redraws: () => redraws,
+    bumpReconnect() {
+      reconnects += 1;
+    },
   };
 }
 
 const QUOTA_OF_SERVER_A = { provider: "a" };
 const QUOTA_OF_SERVER_B = { provider: "b" };
+
+describe("a read across a reconnect", () => {
+  it("keeps the answer drawable but stale until a read started after the reconnect lands", async () => {
+    const rig = createRig();
+    const quota = rig.reads.quota;
+    quota.ensure();
+    await rig.readHost.settle(0, QUOTA_OF_SERVER_A);
+    expect(quota.fresh()).toBe(0);
+
+    // The stream dropped and came back: the old answer is still this server's,
+    // so it stays on screen, but it belongs to the previous generation.
+    rig.bumpReconnect();
+    expect(quota.data()).toEqual(QUOTA_OF_SERVER_A);
+    expect(quota.fresh()).toBe(0);
+
+    // A frame after the reconnect asks again, even though no topic moved. The
+    // generation is part of what the request answered.
+    quota.ensure();
+    expect(rig.readHost.countOf("quota")).toBe(2);
+    expect(quota.fresh()).toBe(0);
+
+    await rig.readHost.settle(1, QUOTA_OF_SERVER_A);
+    expect(quota.fresh()).toBe(1);
+
+    // One read per generation: the frame after the answer asks for nothing.
+    quota.ensure();
+    expect(rig.readHost.countOf("quota")).toBe(2);
+  });
+
+  it("starts the post-reconnect read beside one that predates it and drops the older answer", async () => {
+    const rig = createRig();
+    const quota = rig.reads.quota;
+    quota.ensure();
+    expect(quota.status()).toBe("loading");
+
+    // The reconnect lands while that request is still open. It cannot clear the
+    // new generation's mark, so a frame starts the read that can.
+    rig.bumpReconnect();
+    quota.ensure();
+    expect(rig.readHost.countOf("quota")).toBe(2);
+
+    await rig.readHost.settle(1, QUOTA_OF_SERVER_B);
+    expect(quota.data()).toEqual(QUOTA_OF_SERVER_B);
+    expect(quota.fresh()).toBe(1);
+
+    // The request from before the reconnect answers last and is not drawn.
+    await rig.readHost.settle(0, QUOTA_OF_SERVER_A);
+    expect(quota.data()).toEqual(QUOTA_OF_SERVER_B);
+    expect(quota.fresh()).toBe(1);
+  });
+});
 
 describe("a read across a server switch", () => {
   /** Asks under the first server, then switches while the request is open. */
@@ -129,7 +181,7 @@ describe("a read across a server switch", () => {
     const { rig, quota } = switchWithRequestOpen();
 
     // The old server finally answers. It is not this window's answer, so
-    // neither it nor a redraw of it reaches the tab.
+    // neither it nor a redraw of it reaches the view.
     await rig.readHost.settle(0, QUOTA_OF_SERVER_A);
     expect(quota.data()).toBeUndefined();
     expect(quota.status()).not.toBe("ready");
@@ -190,56 +242,33 @@ describe("a read across a server switch", () => {
     const redraws = rig.redraws();
 
     // The old server answers. Its settle belongs to another window, so it
-    // neither draws nor asks for a redraw: the tab stays in the state that is
+    // neither draws nor asks for a redraw: the view stays in the state that is
     // true of the server in front of the user.
     await rig.readHost.settle(0, QUOTA_OF_SERVER_A);
     expect(quota.data()).toBeUndefined();
     expect(quota.status()).toBe("idle");
     expect(rig.redraws()).toBe(redraws);
   });
-});
 
-describe("the per-key read cache", () => {
-  it("keeps every session a frame asked for, so the next frame requests none", async () => {
+  it("reports a load that never answered as unreachable, and clears it on a switch", async () => {
     const rig = createRig();
-    const ids = ["ses_a", "ses_b", "ses_c"];
+    const quota = rig.reads.quota;
+    quota.ensure();
 
-    // One frame: each composer pill on screen asks for its own session, and the
-    // panel asks for the one its drilldown draws.
-    for (const id of ids) rig.reads.session(id).ensure();
-    expect(rig.readHost.countOf("session")).toBe(3);
-    await rig.readHost.settleAll({ ownSummary: {} });
+    // The request rejects instead of answering: there is no quota to draw, and
+    // the view has to say why rather than stay blank.
+    await rig.readHost.reject(0, new Error("The window is gone."));
+    expect(quota.status()).toBe("failed");
+    expect(quota.failure()).toMatchObject({ kind: "unreachable" });
+    expect(quota.data()).toBeUndefined();
+    // A settle always asks for a frame, and this one carries the sentence.
+    expect(rig.redraws()).toBe(1);
 
-    // The reads that landed are kept, so the same frame again costs nothing:
-    // no re-created read, no request, no settle, no redraw.
-    rig.readHost.forget();
-    const redrawsBefore = rig.redraws();
-    for (const id of ids) rig.reads.session(id).ensure();
-    expect(rig.readHost.calls).toEqual([]);
-    expect(rig.redraws()).toBe(redrawsBefore);
-
-    // A fourth id does not push the first out: the frame after it is still free.
-    rig.reads.session("ses_d").ensure();
-    expect(rig.readHost.calls).toEqual([{ method: "session", input: { sessionId: "ses_d" } }]);
-    await rig.readHost.settleAll({ ownSummary: {} });
-    rig.readHost.forget();
-    for (const id of [...ids, "ses_d"]) rig.reads.session(id).ensure();
-    expect(rig.readHost.calls).toEqual([]);
-  });
-
-  it("starts the cached reads over when another server answers", async () => {
-    const rig = createRig();
-    const before = rig.reads.session("ses_a");
-    before.ensure();
-    await rig.readHost.settleAll({ ownSummary: { cached: 1 } });
-    expect(before.data()).toEqual({ ownSummary: { cached: 1 } });
-
-    // The switch empties the caches: the previous server's totals are not this
-    // window's, so the id is answered by a read that starts from nothing.
+    // The failure belongs to the server it happened on: after a switch the view
+    // says it has nothing for this one instead of repeating the previous
+    // server's error.
     rig.epoch.bump();
-    const after = rig.reads.session("ses_a");
-    expect(after).not.toBe(before);
-    expect(after.data()).toBeUndefined();
-    expect(after.status()).toBe("idle");
+    expect(quota.status()).toBe("idle");
+    expect(quota.failure()).toBeUndefined();
   });
 });

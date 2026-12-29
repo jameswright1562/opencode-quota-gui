@@ -77,7 +77,7 @@ export type AnalyticsWorkerCommand =
   | { kind: "session"; sessionId: string }
   | { kind: "groups"; query: AnalyticsGroupQuery }
   | { kind: "activity"; query: UsageActivityQuery }
-  | { kind: "refresh" }
+  | { kind: "refresh"; range?: RangeKey }
   | { kind: "stats" }
   | { kind: "gc" }
   | { kind: "close" };
@@ -115,6 +115,17 @@ export interface AnalyticsGenerationNotification {
  */
 export interface AnalyticsUpkeepNotification {
   type: "analytics-upkeep";
+  active: boolean;
+}
+
+/**
+ * Unsolicited worker -> host notification: an index sync is running or has
+ * settled. A sync's synchronous SQLite reads block the worker thread, so the
+ * host keeps it alive past the idle grace while active, bounded by the request
+ * budget.
+ */
+export interface AnalyticsSyncingNotification {
+  type: "analytics-syncing";
   active: boolean;
 }
 

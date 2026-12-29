@@ -32,19 +32,30 @@ import type {
   SessionSnapshot,
 } from "../contracts/dashboard.js";
 import { OPENAI_RESETS_ROW_KEY, OPENAI_RESETS_ROW_RESULT_TYPE } from "../contracts/openai-quota.js";
-import { isTransientProviderFailureCategory } from "../contracts/provider-failure.js";
+import {
+  isCredentialRejection,
+  isTransientProviderFailureCategory,
+} from "../contracts/provider-failure.js";
 import type { RangeKey } from "../contracts/ranges.js";
 import type { UsageActivitySnapshot, UsageQuery, UsageSnapshot } from "../contracts/usage.js";
 import type { UsageActivityQuery, UsageActivityResult } from "../contracts/usage-activity.js";
+import { readBillingAccountLinks } from "../lib/billing-account-links.js";
 import { createLoadConfigMeta, loadConfig } from "../lib/config.js";
 import type { QuotaProvider, QuotaProviderContext, QuotaToastEntry } from "../lib/entries.js";
+import { dropCredentialReadCaches } from "../lib/opencode-auth.js";
 import { rawAssistantRowHasTokenUsage } from "../lib/opencode-storage.js";
+import { PLAN_KEY_PREFIX } from "../lib/quota-identity.js";
 import {
   collectQuotaDashboardProviderResults,
   type QuotaStatusLiveProbe,
 } from "../lib/quota-render-data.js";
-import { quotaResultMeasuredAtMs, withoutClaudeAgentSavedResets } from "../lib/quota-state.js";
+import {
+  missingRetainedEntries,
+  quotaResultMeasuredAtMs,
+  withoutExpiredClaudeResetEntries,
+} from "../lib/quota-state.js";
 import type { QuotaToastConfig } from "../lib/types.js";
+import { clearOpenCodeGoNotSubscribedCache } from "../providers/opencode-go.js";
 import { getProviders } from "../providers/registry.js";
 import {
   AnalyticsNotFoundError,
@@ -78,7 +89,7 @@ import {
   listTemporalProviderSources,
   readBundledTemporalCatalog,
 } from "./temporal-status.js";
-import { resolveHostTimeZone } from "./time-zone.js";
+import { resolveHostTimeZone, utcOffsetTable } from "./time-zone.js";
 import type { UsageActivityRetention } from "./usage-activity-retention.js";
 import { createUsageActivityRetention } from "./usage-activity-retention.js";
 import type { UsageImportStatus } from "./usage-import-service.js";
@@ -176,8 +187,11 @@ export type DashboardReadSource = Pick<
    * The snapshot service serves it before a cold open's own read can answer.
    */
   retainedActivity?: Pick<UsageActivityRetention, "read">;
-  /** One shared analytics refresh per transport tick, if the service loaded. */
-  refreshAnalytics?(): Promise<void>;
+  /**
+   * One shared analytics refresh per transport tick, if the service loaded.
+   * With a range (an analytics page asked) it loads the service when needed.
+   */
+  refreshAnalytics?(range?: RangeKey): Promise<void>;
   /**
    * Closed analytics worker state for diagnostics. Never starts the worker: a
    * service that was never loaded answers `disabled`.
@@ -277,6 +291,45 @@ export function selectQuotaProviders(
 ): QuotaProvider[] {
   const enabled = config.enabledProviders === "auto" ? undefined : new Set(config.enabledProviders);
   return providers.filter((provider) => enabled === undefined || enabled.has(provider.id));
+}
+
+/**
+ * Every instant a quota answer dates: the poll time, each row's reset boundary,
+ * each banked reset's expiry, and each retry it schedules.
+ *
+ * A provider may report a reset months out (an annual window) or a reset credit
+ * that expires next quarter, so the table follows the payload's own instants
+ * rather than a fixed horizon around "now".
+ */
+function quotaInstants(cards: QuotaSnapshot["providers"]["cards"], polledAtMs: number): number[] {
+  const instants: number[] = [polledAtMs];
+  function consider(iso: string | null | undefined): void {
+    if (iso === undefined || iso === null) return;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms)) instants.push(ms);
+  }
+  for (const card of cards) {
+    for (const row of card.rows) {
+      consider(row.resetAtIso);
+      for (const credit of row.bankedResets?.credits ?? []) consider(credit.expiresAtIso);
+    }
+    for (const error of card.errors) {
+      if (error.retryAtMs !== undefined) instants.push(error.retryAtMs);
+    }
+  }
+  return instants;
+}
+
+/** Every instant the temporal half dates: the phase changes it names. */
+function temporalInstants(temporal: QuotaSnapshot["temporal"]): number[] {
+  const instants: number[] = [];
+  if (temporal === undefined) return instants;
+  for (const provider of temporal.providers) {
+    for (const model of provider.models) {
+      if (model.nextChangeAtMs !== undefined) instants.push(model.nextChangeAtMs);
+    }
+  }
+  return instants;
 }
 
 /**
@@ -381,7 +434,7 @@ function rowMeasurementEvidence(
     if (card.planLabel === undefined) continue;
     planKeyByCard.set(
       card.cardId,
-      `plan:${hashQuotaCardIdentity(card.providerId, card.planLabel)}`,
+      `${PLAN_KEY_PREFIX}${hashQuotaCardIdentity(card.providerId, card.planLabel)}`,
     );
   }
 
@@ -612,6 +665,7 @@ export function createDashboardReadSource(
       if (!selectedIds.has(providerId)) lastGoodProbes.delete(providerId);
     }
 
+    const expiryNowMs = now();
     const merged: MergedProbe[] = [];
     const seen = new Set<string>();
     let anyFresh = false;
@@ -643,11 +697,21 @@ export function createDashboardReadSource(
       }
       const errors = probe.result.errors.filter((error) => error.kind !== "intentional-filter");
       anyError ||= errors.length > 0;
-      const failed = new Set(errors.map((error) => cardSourceKey(error.sourceId, accountIds)));
+      const keyForError = (error: (typeof errors)[number]) =>
+        cardSourceKey(error.sourceId, accountIds);
+      // A credential rejection wins over every retryable/transient/unclassified outcome on the
+      // same key: the account may have changed, so its stored rows must be purged, never kept.
+      const credentialKeys = new Set(errors.filter(isCredentialRejection).map(keyForError));
+      const providerWideCredentialFailure = errors.some(
+        (error) => isCredentialRejection(error) && error.sourceId === undefined,
+      );
+      const failed = new Set(errors.map(keyForError));
       const rateLimited = new Set(
         errors
-          .filter((error) => error.retryAtMs !== undefined)
-          .map((error) => cardSourceKey(error.sourceId, accountIds)),
+          .filter(
+            (error) => error.retryAtMs !== undefined && !credentialKeys.has(keyForError(error)),
+          )
+          .map(keyForError),
       );
       // A transient failure key that still carries entries is treated as a quota-state last-good
       // snapshot: those rows were measured before the failure, so they are retained and marked
@@ -658,11 +722,12 @@ export function createDashboardReadSource(
         errors
           .filter(
             (error) =>
-              isTransientProviderFailureCategory(error.failureCategory) ||
-              error.attemptOutcome === "transient" ||
-              error.attemptOutcome === "cooldown",
+              !credentialKeys.has(keyForError(error)) &&
+              (isTransientProviderFailureCategory(error.failureCategory) ||
+                error.attemptOutcome === "transient" ||
+                error.attemptOutcome === "cooldown"),
           )
-          .map((error) => cardSourceKey(error.sourceId, accountIds)),
+          .map(keyForError),
       );
       // A provider that previously produced rows for this key keeps them when a later attempt
       // fails in an unclassified way: an unknown category is treated as transient instead of
@@ -672,14 +737,13 @@ export function createDashboardReadSource(
       const unknownRetainedKeys = new Set(
         errors
           .filter((error) => {
-            const key = cardSourceKey(error.sourceId, accountIds);
+            const key = keyForError(error);
+            if (credentialKeys.has(key)) return false;
             if (entries.has(key) || rateLimited.has(key) || explicitTransientKeys.has(key))
-              return false;
-            if (error.failureCategory === "credentials" || error.attemptOutcome === "credentials")
               return false;
             return keyHasLastGood(key);
           })
-          .map((error) => cardSourceKey(error.sourceId, accountIds)),
+          .map(keyForError),
       );
       const transientKeys = new Set([...explicitTransientKeys, ...unknownRetainedKeys]);
       const retainedEntryKeys = [...entries.keys()].filter(
@@ -689,39 +753,64 @@ export function createDashboardReadSource(
         (key) => !rateLimited.has(key) && !transientKeys.has(key),
       );
       anyFresh ||= freshKeys.length > 0;
+      // A provider-wide credential failure invalidates every stored row for this probe, not only
+      // the keys its errors name: scoped rows from before a sign-in change must not survive.
+      if (providerWideCredentialFailure) store?.bySource.clear();
       const next = new Map<SourceKey, QuotaToastEntry[]>();
       const retained = new Set<SourceKey>();
       for (const key of freshKeys) next.set(key, entries.get(key)!);
       for (const key of retainedEntryKeys) {
-        const safe = withoutClaudeAgentSavedResets(entries.get(key)!);
-        entries.set(key, safe);
-        next.set(key, safe);
-        retained.add(key);
+        const current = entries.get(key)!;
+        // A transient failure for a key that still carries rows may be a partial measurement: the
+        // stored last-good rows it omitted are kept, while its own rows win for the same identity.
+        // Credential rejections are excluded from transientKeys, so they never merge.
+        const stored = store?.bySource
+          .get(key)
+          ?.filter((entry) => cardSourceKey(entry.accounting.sourceId, accountIds) === key);
+        const merged = stored ? [...current, ...missingRetainedEntries(current, stored)] : current;
+        const live = withoutExpiredClaudeResetEntries(merged, expiryNowMs);
+        entries.set(key, live);
+        if (live.length > 0) {
+          next.set(key, live);
+          retained.add(key);
+        }
       }
       for (const key of rateLimited)
         if (entries.has(key)) {
-          retained.add(key);
-          // A failed refresh proves neither eligibility nor expiry, so retained rows drop saved
-          // resets. The probe's own rows are this cycle's last-good measurement, so they are kept
-          // for the next cycle too instead of only when an earlier cycle already stored some.
-          const old = withoutClaudeAgentSavedResets(store?.bySource.get(key) ?? entries.get(key)!);
+          // A failed refresh proves neither eligibility nor expiry, so the probe's own rows are
+          // this cycle's last-good measurement and are kept for the next cycle too instead of
+          // only when an earlier cycle already stored some. Expired resets are dropped from both
+          // the returned rows and the stored copy.
+          const liveCurrent = withoutExpiredClaudeResetEntries(entries.get(key)!, expiryNowMs);
+          entries.set(key, liveCurrent);
+          const storedLive = withoutExpiredClaudeResetEntries(
+            store?.bySource.get(key) ?? liveCurrent,
+            expiryNowMs,
+          );
+          const old = storedLive.length > 0 ? storedLive : liveCurrent;
+          if (liveCurrent.length > 0 || old.length > 0) retained.add(key);
           if (old.length > 0) next.set(key, old);
         }
       // A failure that is neither transient nor rate-limited (a credential rejection) proves the
       // account may have changed. It must not reattach the old measurement, and the stored copy is
-      // purged so a later empty result cannot bring it back.
+      // purged so a later empty result cannot bring it back. Credential keys are purged even when
+      // another error on the same key would otherwise have retained them.
       for (const key of failed) {
-        if (!transientKeys.has(key) && !rateLimited.has(key)) store?.bySource.delete(key);
+        if (credentialKeys.has(key) || (!transientKeys.has(key) && !rateLimited.has(key))) {
+          store?.bySource.delete(key);
+        }
       }
       for (const [key, old] of store?.bySource ?? []) {
+        if (credentialKeys.has(key)) continue;
         if (entries.has(key) || (freshKeys.length > 0 && !failed.has(key))) continue;
         if (key !== UNSCOPED && !accountIds.has(key)) continue;
-        const safe = withoutClaudeAgentSavedResets(old).filter(
-          (entry) => cardSourceKey(entry.accounting.sourceId, accountIds) === key,
+        const scoped = withoutExpiredClaudeResetEntries(
+          old.filter((entry) => cardSourceKey(entry.accounting.sourceId, accountIds) === key),
+          expiryNowMs,
         );
-        if (safe.length === 0) continue;
-        entries.set(key, safe);
-        next.set(key, safe);
+        if (scoped.length === 0) continue;
+        entries.set(key, scoped);
+        next.set(key, scoped);
         retained.add(key);
       }
       if (probe.cacheScope)
@@ -764,6 +853,12 @@ export function createDashboardReadSource(
   }
 
   async function runQuotaCycle(refresh = false): Promise<QuotaSnapshot> {
+    if (refresh) {
+      // A user-forced refresh re-reads credentials and re-asks keys that were
+      // remembered as not subscribed; ordinary polls and probes keep caches.
+      dropCredentialReadCaches();
+      clearOpenCodeGoNotSubscribedCache();
+    }
     const nowMs = now();
     try {
       const config = await loadDashboardConfig();
@@ -782,17 +877,22 @@ export function createDashboardReadSource(
         nowMs: projectionNowMs,
         providerLabel: options.providerLabel,
       });
+      const temporal = temporalStatusForCards(cards, nowMs);
       const snapshot: QuotaSnapshot = {
         generatedAtMs: nowMs,
         stale: merged.substituted,
         timeZone,
+        // The poll, every reset expiry, retry and phase change this answer dates.
+        utcOffsets: utcOffsetTable(
+          [...quotaInstants(cards, projectionNowMs), ...temporalInstants(temporal)],
+          timeZone,
+        ),
         providers: {
           cards,
           enabledProviders: config.enabledProviders,
           polledAtMs: projectionNowMs,
         },
       };
-      const temporal = temporalStatusForCards(cards, nowMs);
       if (temporal) snapshot.temporal = temporal;
       // Genuine measurement identity per card, never part of the DTO: the
       // provider's own accounting time when supplied, else the fetch/cache
@@ -921,6 +1021,9 @@ export function createDashboardReadSource(
     now,
     timeZone,
     latestQuotaCards: () => lastQuotaSnapshot?.providers.cards,
+    // A proven billing-account relation outlives a restart and a failed read,
+    // so Usage names one account even before the first quota cycle.
+    presentationLinks: async () => readBillingAccountLinks(),
   });
 
   async function usage(input: UsageQuery): Promise<UsageSnapshot> {
@@ -931,11 +1034,12 @@ export function createDashboardReadSource(
     return usageSnapshots.activity(input);
   }
 
-  async function refreshAnalytics(): Promise<void> {
+  async function refreshAnalytics(range?: RangeKey): Promise<void> {
     // A quota-only dashboard never loaded analytics, so never start the worker.
-    if (!analyticsPromise) return;
-    const service = await analyticsPromise;
-    await service.refresh?.();
+    // A range is an open analytics page, which needs it anyway.
+    if (!analyticsPromise && range === undefined) return;
+    const service = await getAnalyticsService();
+    await service.refresh?.(range);
   }
 
   function analyticsState(): AnalyticsWorkerState {

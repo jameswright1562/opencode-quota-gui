@@ -10,9 +10,12 @@ import { isAnalyticsGroupQuery } from "./contracts/analytics-entity.js";
 import {
   type DashboardRpcCacheObserverEvent,
   isDashboardRpcCacheObserverEvent,
+  isDashboardRpcCacheObserverHistoryOutput,
+  isValidResourceId,
 } from "./contracts/cache-observer.js";
 import {
   type AnalyticsGroupQuery,
+  type AnalyticsRefreshInput,
   DASHBOARD_CONTRACT_VERSION,
   DASHBOARD_RPC_ID,
   type DashboardEventTopic,
@@ -21,6 +24,7 @@ import {
 } from "./contracts/dashboard.js";
 import {
   isAnalyticsGroupSnapshot,
+  isAnalyticsRefreshStatus,
   isDashboardHealth,
   isDashboardServerFacts,
   isDeleteImportedHistoryResult,
@@ -35,6 +39,8 @@ import {
   isUsageActivitySnapshot,
   isUsageSnapshot,
 } from "./contracts/dto-guards.js";
+import { isEmbedDocumentPayload } from "./contracts/embed-document.js";
+import { type EmbedReadPackedOutput, isEmbedReadPackedOutput } from "./contracts/embed-read.js";
 import { hasControlCharacters, hasExactKeys, hasOnlyKeys } from "./contracts/guards.js";
 import { isRangeKey, type RangeKey } from "./contracts/ranges.js";
 import {
@@ -57,8 +63,11 @@ import {
 export {
   type DashboardRpcCacheObserverEvent,
   type DashboardRpcCacheObserverEventData,
+  type DashboardRpcCacheObserverHistoryInvocation,
+  type DashboardRpcCacheObserverHistoryOutput,
   isDashboardRpcCacheObserverEvent,
   isDashboardRpcCacheObserverEventData,
+  isDashboardRpcCacheObserverHistoryOutput,
 } from "./contracts/cache-observer.js";
 
 export const QUOTA_RPC_ID = "opencode-quota-gui";
@@ -221,6 +230,14 @@ export type DashboardRpcWatchInput = {
   scope: DashboardRpcViewScope;
   /** Optional for older callers; Native uses it to correlate the source cutover snapshot. */
   attemptNonce?: string;
+  /**
+   * Lease the viewer instead of holding the request open.
+   *
+   * The server keeps the scoped viewer for a fixed lease and answers at once;
+   * the caller renews before it ends. Without it the call holds until aborted,
+   * which is what older clients expect.
+   */
+  lease?: true;
 };
 export type DashboardRpcWatchOutput = { active: boolean };
 export type DashboardRpcOpenSettingsOutput = { opened: true };
@@ -245,8 +262,14 @@ export type DashboardRpcErrorDetails = {
   key?: string;
   reason?: string;
 };
-
-const MAX_RESOURCE_ID_LENGTH = 256;
+/**
+ * One relayed read: an allowlisted method and the input that method declares.
+ *
+ * `method` is checked against the shared allowlist and `input` against the
+ * named method's own schema by the server handler; this schema only fixes the
+ * envelope, so the page cannot send anything else alongside them.
+ */
+export type DashboardRpcEmbedReadInput = { method: string; input?: unknown };
 
 const NO_INPUT = schema<DashboardRpcNoInput>(
   (value) =>
@@ -302,10 +325,6 @@ const QUOTA_NOTIFICATION_KINDS: readonly DashboardRpcQuotaNotificationKind[] = [
   "provider-error",
 ];
 
-function isValidResourceId(value: string): boolean {
-  return value.length > 0 && value.length <= MAX_RESOURCE_ID_LENGTH && !hasControlCharacters(value);
-}
-
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string");
 }
@@ -325,6 +344,16 @@ function usageQuerySchema(): QuotaRpcSchema<UsageQuery> {
       : "range must be one of current, 24h, 7d, 30d, lifetime";
   });
 }
+
+/** Every session-scoped read takes exactly one session resource id. */
+const SESSION_ID_INPUT = schema<{ sessionId: string }>((value) => {
+  if (!isObject(value) || !hasExactKeys(value, ["sessionId"])) {
+    return "input must contain only sessionId";
+  }
+  return typeof value.sessionId === "string" && isValidResourceId(value.sessionId)
+    ? null
+    : "sessionId must be a non-empty resource id";
+});
 
 /**
  * The explicit typed dashboard RPC. Methods map to a dashboard data-source or
@@ -402,6 +431,22 @@ export const DashboardRpc = {
       output: output(isDashboardServerFacts),
       errors: DASHBOARD_RPC_ERRORS,
     },
+    /**
+     * The built embed page, for the window half to hand to
+     * `Embeds.CreateAsync` (`opencode.d.ts:11269-11290`).
+     *
+     * Fixed and input-free on purpose: the file is this package's own build
+     * output, never a caller's path, and the answer names the build that wrote
+     * it so a window half from another build refuses it instead of drawing it
+     * (`src/psychoscript/embed/host.ts`). The page never calls it — it is not in
+     * the relay's allowlist — so this is a window-level method like
+     * `diagnostics`.
+     */
+    embedDocument: {
+      input: NO_INPUT,
+      output: output(isEmbedDocumentPayload),
+      errors: DASHBOARD_RPC_ERRORS,
+    },
     quota: {
       input: schema<{ refresh?: boolean }>(
         (value) => {
@@ -470,15 +515,35 @@ export const DashboardRpc = {
       errors: DASHBOARD_RPC_ERRORS,
     },
     session: {
-      input: schema<{ sessionId: string }>((value) => {
-        if (!isObject(value) || !hasExactKeys(value, ["sessionId"])) {
-          return "input must contain only sessionId";
-        }
-        return typeof value.sessionId === "string" && isValidResourceId(value.sessionId)
-          ? null
-          : "sessionId must be a non-empty resource id";
-      }),
+      input: SESSION_ID_INPUT,
       output: output(isSessionSnapshot),
+      errors: DASHBOARD_RPC_ERRORS,
+    },
+    /**
+     * Starts or joins the server's one forced analytics sync, or reports how it
+     * stands; it never waits for the sync. Additive: the browser never calls it.
+     */
+    analyticsRefresh: {
+      input: schema<AnalyticsRefreshInput>((value) => {
+        if (!isObject(value) || !hasOnlyKeys(value, ["range", "manual"])) {
+          return "input must contain only range and manual";
+        }
+        if (value.manual !== undefined && typeof value.manual !== "boolean") {
+          return "manual must be boolean";
+        }
+        return value.range === undefined ? null : checkRange(value);
+      }),
+      output: output(isAnalyticsRefreshStatus),
+      errors: DASHBOARD_RPC_ERRORS,
+    },
+    /**
+     * The one completed cache invocation a window may date an observation with:
+     * at most one, and none when the session has no eligible request since its
+     * last completed compaction. Additive: the 1.4.0 client never calls it.
+     */
+    cacheObserverHistory: {
+      input: SESSION_ID_INPUT,
+      output: output(isDashboardRpcCacheObserverHistoryOutput),
       errors: DASHBOARD_RPC_ERRORS,
     },
     settings: {
@@ -556,11 +621,14 @@ export const DashboardRpc = {
     },
     watch: {
       input: schema<DashboardRpcWatchInput>((value) => {
-        if (!isObject(value) || !hasOnlyKeys(value, ["scope", "attemptNonce"])) {
-          return "input must contain only scope and attemptNonce";
+        if (!isObject(value) || !hasOnlyKeys(value, ["scope", "attemptNonce", "lease"])) {
+          return "input must contain only scope, attemptNonce and lease";
         }
         if (value.scope !== "quota" && value.scope !== "analytics") {
           return "scope must be quota or analytics";
+        }
+        if (value.lease !== undefined && value.lease !== true) {
+          return "lease must be true when given";
         }
         return value.attemptNonce === undefined ||
           (typeof value.attemptNonce === "string" && isValidResourceId(value.attemptNonce))
@@ -569,6 +637,29 @@ export const DashboardRpc = {
       }),
       output: schema<DashboardRpcWatchOutput>((value) =>
         isObject(value) && typeof value.active === "boolean" ? null : "output must report active",
+      ),
+      errors: DASHBOARD_RPC_ERRORS,
+    },
+    /**
+     * One relayed read, packed for the embed: the inner method's output as
+     * gzip-base64 text.
+     *
+     * The page's relay calls it with an allowlisted method and that method's
+     * own input; the server validates both against the same definitions the
+     * typed methods use. An undefined inner return stays undefined, exactly as
+     * the typed method's answer would be.
+     */
+    embedRead: {
+      input: schema<DashboardRpcEmbedReadInput>((value) => {
+        if (!isObject(value) || !hasOnlyKeys(value, ["method", "input"])) {
+          return "input must contain only method and input";
+        }
+        return typeof value.method === "string" ? null : "method must be a string";
+      }),
+      output: schema<EmbedReadPackedOutput | undefined>((value) =>
+        value === undefined || isEmbedReadPackedOutput(value)
+          ? null
+          : "output must be a packed embed read",
       ),
       errors: DASHBOARD_RPC_ERRORS,
     },

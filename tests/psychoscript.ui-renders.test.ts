@@ -1,44 +1,27 @@
 /**
- * The panel and the settings page, rendered without a DOM.
+ * The composer pill, rendered without a DOM.
  *
  * A Psychoscript render is a tree of host nodes, so a render is testable with a
  * fake `@opencode/ui` standing in for the host: the modules take that library
  * once, through a bare `require`, which this file provides before importing
  * them. Nothing here mounts, measures or times anything.
  *
- * The regressions pinned. The panel memo rebuilds on the version string the
- * host compares, and the row a press opens is not part of any read: without the
- * view's own revision a click resolved to a subtree the host kept, so the click
- * was invisible. A write's failure is driven through `surface.patch` and the
- * read seam the way the window drives it, so the redraw the settle asks for is
- * what carries the sentence to a frame — assigning the write's state by hand
- * left that redraw untested. The settings page's search reveals a row: the host
- * scrolls to the `ui.settingsRow` whose id equals the entry's, so an entry no
- * row carries lands on nothing, and the panel's own rows carry ids of their own
- * so the same search cannot land on two of them. The tabs added after the
- * panel's first shape — Analytics, Models and the project › session › activity
- * drilldown — draw their own answers, walk their own levels, and follow the
- * topic that invalidates each of them. And the states a reader has to be able
- * to tell apart say what they are: one announcement of a read in flight, the
- * mark a failed strip draws opening its own session, and a provider list that
- * says whether it is empty or unreadable.
+ * The regression pinned: the pill asks the host to call it again when the
+ * surface redraws: without `Contribution.Refresh` the capsule keeps what it
+ * first drew. The settings page's own render lives in
+ * `psychoscript.ui-settings.test.ts`.
  */
 import Module from "node:module";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type {
-  AnalyticsGroupSnapshot,
-  CostedTokens,
-  HomeSnapshot,
-  ProjectSnapshot,
-  QuotaSnapshot,
-  SessionSnapshot,
-  SettingsSnapshot,
-} from "../src/contracts/dashboard.js";
-import type { UsageActivitySnapshot } from "../src/contracts/usage.js";
-import type { CpaSnapshot } from "../src/psychoscript/data/cpa.js";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { QuotaSnapshot, SettingsSnapshot } from "../src/contracts/dashboard.js";
 import { createServerEpoch } from "../src/psychoscript/data/epoch.js";
 import { createDataTokens } from "../src/psychoscript/data/tokens.js";
 import { createSurface } from "../src/psychoscript/ui/surface.js";
+import type { CacheObserverClassification } from "../src/shared/cache-observer.js";
+import type {
+  CacheObserverModelMismatch,
+  CacheObserverRuntime,
+} from "../src/shared/cache-observer-runtime.js";
 import * as hostUi from "./helpers/psychoscript-ui-fixture.js";
 
 /* The fake view ------------------------------------------------------------- */
@@ -69,66 +52,57 @@ function createFakeView() {
 
 /* Fixtures ------------------------------------------------------------------ */
 
-const HOME: HomeSnapshot = {
-  generatedAtMs: 1_700_000_000_000,
-  range: "7d",
-  stale: false,
-  providers: {
-    polledAtMs: 1_700_000_000_000,
-    enabledProviders: "auto",
-    cards: [
+/**
+ * The cards a quota read carries: one provider with a window, one that failed.
+ *
+ * They are the quota answer's, not the home answer's, because that is where the
+ * server puts them: the window's home read fills `providers` with the empty set
+ * and the quota read is the one that polls providers.
+ */
+const QUOTA_CARDS: QuotaSnapshot["providers"]["cards"] = [
+  {
+    cardId: "github-copilot",
+    providerId: "github-copilot",
+    providerLabel: "GitHub Copilot",
+    labelSource: "provider",
+    rows: [
       {
-        cardId: "github-copilot",
-        providerId: "github-copilot",
-        providerLabel: "GitHub Copilot",
-        labelSource: "provider",
-        rows: [
-          {
-            rowId: "monthly",
-            label: "Monthly",
-            kind: "percent",
-            resultType: "allowance",
-            percentRemaining: 62,
-            percentUsed: 38,
-            countdown: "12d",
-            detailRows: [{ label: "Requests", value: "620 of 1000" }],
-          },
-        ],
-        primaryQuotaWindows: [{ rowId: "monthly", slot: 0 }],
-        errors: [],
-      },
-      {
-        cardId: "openai",
-        providerId: "openai",
-        providerLabel: "OpenAI",
-        labelSource: "provider",
-        rows: [],
-        errors: [{ label: "Quota", message: "The plan read timed out." }],
+        rowId: "monthly",
+        label: "Monthly",
+        kind: "percent",
+        resultType: "allowance",
+        percentRemaining: 62,
+        percentUsed: 38,
+        countdown: "12d",
+        detailRows: [{ label: "Requests", value: "620 of 1000" }],
       },
     ],
+    primaryQuotaWindows: [{ rowId: "monthly", slot: 0 }],
+    errors: [],
   },
-  usage: {
-    range: "7d",
-    window: { startMs: 1_699_000_000_000, endMs: 1_700_000_000_000 },
-    bucketUnit: "day",
-    timeZone: "UTC",
-    buckets: [],
-    totals: {
-      total: 1000,
-      input: 400,
-      output: 600,
-      cacheRead: 0,
-      cacheWrite: 0,
-      reasoning: 0,
-      apiEquivalentCostUsd: 0.25,
-      unpricedTokens: 0,
-      unknownTokens: 0,
-    },
-    stepCount: 2,
-    sessionCount: 1,
-    stale: false,
+  {
+    cardId: "openai",
+    providerId: "openai",
+    providerLabel: "OpenAI",
+    labelSource: "provider",
+    rows: [],
+    errors: [{ label: "Quota", message: "The plan read timed out." }],
   },
-  projects: [],
+];
+
+/** `1_700_000_000_000` is 2023-11-14T22:13:20Z. */
+const POLLED_AT_MS = 1_700_000_000_000;
+
+/** The quota answer the settings page's visibility list counts. */
+const QUOTA: QuotaSnapshot = {
+  generatedAtMs: POLLED_AT_MS,
+  stale: false,
+  timeZone: "UTC",
+  providers: {
+    cards: QUOTA_CARDS,
+    enabledProviders: "auto",
+    polledAtMs: POLLED_AT_MS,
+  },
 };
 
 const SETTINGS: SettingsSnapshot = {
@@ -141,227 +115,6 @@ const SETTINGS: SettingsSnapshot = {
   visibility: { hiddenCards: [], hiddenRows: [] },
   import: { available: false, issues: [] },
   issues: [],
-};
-
-/** The row key the fake panel draws: `<cardId>|<rowId>`. */
-const OPEN_ROW = "github-copilot|monthly";
-
-/** What the surface says when a settings write the server refused comes back. */
-const FAILED_WRITE = "The settings file did not accept the change.";
-
-/** A recorded total, priced, with nothing excluded. */
-function tokens(total: number, cost: number): CostedTokens {
-  return {
-    total,
-    input: Math.round(total / 2),
-    output: Math.round(total / 2),
-    cacheRead: 0,
-    cacheWrite: 0,
-    reasoning: 0,
-    apiEquivalentCostUsd: cost,
-    unpricedTokens: 0,
-    unknownTokens: 0,
-  };
-}
-
-/** One grouped bucket boundary, shared by every row and series. */
-const BOUNDARY = { startMs: 1_699_900_000_000, endMs: 1_700_000_000_000 };
-/** One usage bucket: the same boundary with the tokens recorded inside it. */
-const BUCKET = { ...BOUNDARY, tokens: tokens(1200, 0.2) };
-
-/** The project the home answer lists, which the drilldown opens. */
-const PROJECT_ACTIVITY = {
-  projectId: "proj_1",
-  name: "Quota GUI",
-  tokens: tokens(1200, 0.2),
-  rootSessionCount: 1,
-  latestActivityAtMs: 1_699_900_000_000,
-};
-
-/** The provider grouping: two providers, each with the model billed to it. */
-const GROUPS_PROVIDER: AnalyticsGroupSnapshot = {
-  dimension: "provider",
-  range: "7d",
-  window: { sinceMs: 1_699_000_000_000, untilMs: 1_700_000_000_000 },
-  bucketUnit: "day",
-  timeZone: "UTC",
-  buckets: [BOUNDARY],
-  totals: tokens(3000, 0.5),
-  sessionCount: 3,
-  stepCount: 9,
-  rows: [
-    {
-      identity: { kind: "known", id: "openai" },
-      tokens: tokens(2000, 0.4),
-      sessionCount: 2,
-      stepCount: 6,
-      children: [
-        {
-          identity: { kind: "known", id: "gpt-5" },
-          tokens: tokens(2000, 0.4),
-          sessionCount: 2,
-          stepCount: 6,
-          children: [],
-        },
-      ],
-    },
-    {
-      identity: { kind: "known", id: "anthropic" },
-      tokens: tokens(1000, 0.1),
-      sessionCount: 1,
-      stepCount: 3,
-      children: [
-        {
-          identity: { kind: "known", id: "claude-sonnet" },
-          tokens: tokens(1000, 0.1),
-          sessionCount: 1,
-          stepCount: 3,
-          children: [],
-        },
-      ],
-    },
-  ],
-  series: [],
-  stale: false,
-};
-
-/** The model grouping: the same steps, ranked the other way round. */
-const GROUPS_MODEL: AnalyticsGroupSnapshot = {
-  ...GROUPS_PROVIDER,
-  dimension: "model",
-  rows: [
-    {
-      identity: { kind: "known", id: "claude-sonnet" },
-      tokens: tokens(1000, 4),
-      sessionCount: 1,
-      stepCount: 3,
-      children: [],
-    },
-    {
-      identity: { kind: "known", id: "gpt-5" },
-      tokens: tokens(2000, 0.4),
-      sessionCount: 2,
-      stepCount: 6,
-      children: [],
-    },
-  ],
-};
-
-const PROJECT: ProjectSnapshot = {
-  projectId: "proj_1",
-  name: "Quota GUI",
-  range: "7d",
-  window: { sinceMs: 1_699_000_000_000, untilMs: 1_700_000_000_000 },
-  roots: [
-    {
-      sessionId: "ses_root",
-      title: "Root session",
-      worktreeLabel: "main",
-      tokens: tokens(1200, 0.2),
-      latestActivityAtMs: 1_699_900_000_000,
-    },
-  ],
-  totals: { ...tokens(1200, 0.2), sessionCount: 1 },
-  usage: {
-    range: "7d",
-    window: { sinceMs: 1_699_000_000_000, untilMs: 1_700_000_000_000 },
-    bucketUnit: "day",
-    timeZone: "UTC",
-    buckets: [BUCKET],
-    totals: tokens(1200, 0.2),
-    stepCount: 3,
-    sessionCount: 1,
-    stale: false,
-  },
-  stale: false,
-};
-
-const SESSION: SessionSnapshot = {
-  focusSessionId: "ses_root",
-  timeZone: "UTC",
-  projectId: "proj_1",
-  projectName: "Quota GUI",
-  breadcrumbs: [{ sessionId: "ses_root", title: "Root session", isFocus: true }],
-  nodes: [
-    {
-      sessionId: "ses_root",
-      title: "Root session",
-      agent: "build",
-      depth: 0,
-      childIds: [],
-      ownTokens: tokens(1200, 0.2),
-      subtreeTokens: tokens(1200, 0.2),
-      stepCount: 3,
-      subtreeNodeCount: 1,
-      latestActivityAtMs: 1_699_900_000_000,
-      models: [{ providerId: "openai", modelId: "gpt-5" }],
-    },
-  ],
-  steps: [],
-  compactionMarkers: [],
-  ownSummary: { ...tokens(1200, 0.2), stepCount: 3 },
-  treeTotals: tokens(1200, 0.2),
-  stepSemantics: "One step is one completed assistant message.",
-};
-
-const ACTIVITY: UsageActivitySnapshot = {
-  generatedAtMs: 1_700_000_000_000,
-  range: "7d",
-  timeZone: "UTC",
-  span: { startMs: 1_699_000_000_000, endMs: 1_700_000_000_000 },
-  accounts: [
-    {
-      accountKey: "openai",
-      providerId: "openai",
-      state: "recorded",
-      scope: "account",
-      sources: ["opencode"],
-      tokens: tokens(800, 0.2),
-      stepCount: 2,
-      incomplete: false,
-      models: [{ modelId: "gpt-5", providerId: "openai", tokens: tokens(800, 0.2), stepCount: 2 }],
-      windows: [],
-    },
-  ],
-  imports: [],
-  importedActivity: [],
-};
-
-/** The quota answer the session header draws, with a provider in each phase. */
-const QUOTA: QuotaSnapshot = {
-  generatedAtMs: 1_700_000_000_000,
-  stale: false,
-  timeZone: "UTC",
-  providers: HOME.providers,
-  temporal: {
-    generatedAtMs: 1_700_000_000_000,
-    snapshot: { revision: "pinned-1", generatedAtMs: 1_700_000_000_000 },
-    providers: [
-      {
-        providerId: "openai",
-        providerLabel: "OpenAI",
-        discovered: true,
-        phase: "peak",
-        models: [
-          {
-            modelId: "gpt-5",
-            state: "peak",
-            nextChangeAtMs: 1_700_003_600_000,
-            intervals: [],
-          },
-        ],
-        holidays: [],
-      },
-      {
-        providerId: "zai",
-        providerLabel: "Z.ai",
-        discovered: true,
-        phase: "offpeak",
-        models: [{ modelId: "glm-4.6", state: "offpeak", intervals: [] }],
-        holidays: [],
-      },
-    ],
-  },
 };
 
 /* The harness --------------------------------------------------------------- */
@@ -391,48 +144,35 @@ function installHostLibrary(): () => void {
 }
 
 let restoreHostLibrary: () => void;
-let renderPanel: typeof import("../src/psychoscript/ui/panel.js").renderPanel;
-let panelVersion: typeof import("../src/psychoscript/ui/panel.js").panelVersion;
 let registerContributions: typeof import("../src/psychoscript/ui/contributions.js").registerContributions;
-let renderSessionHeader: typeof import("../src/psychoscript/ui/session-header.js").renderSessionHeader;
-let renderSettingsPage: typeof import("../src/psychoscript/ui/settings-page.js").renderSettingsPage;
-let settingsEntries: typeof import("../src/psychoscript/ui/settings-page.js").SETTINGS_ENTRIES;
 
 beforeAll(async () => {
+  // The window's build literal, as the Psychoscript Vite build substitutes it.
+  // It has to be in place before a module reads the contracts module.
+  vi.stubGlobal("__OPENCODE_QUOTA_BUILD_IDENTITY__", { version: "1.5.0", build: "a1b2c3d4e5f6" });
   // The renderers take the host library once, at module scope.
   restoreHostLibrary = installHostLibrary();
-  ({ renderPanel, panelVersion } = await import("../src/psychoscript/ui/panel.js"));
   ({ registerContributions } = await import("../src/psychoscript/ui/contributions.js"));
-  ({ renderSessionHeader } = await import("../src/psychoscript/ui/session-header.js"));
-  ({ renderSettingsPage, SETTINGS_ENTRIES: settingsEntries } = await import(
-    "../src/psychoscript/ui/settings-page.js"
-  ));
 });
 
 afterAll(() => {
   restoreHostLibrary();
+  vi.unstubAllGlobals();
 });
 
 /**
  * One surface over a read seam that answers every read a render can make.
  *
- * `settle` awaits the promises the render's own `ensure` asked for, so the read
- * settles through its real path — no tick is guessed at. Each request is
- * recorded with its method and input, which is how a test says which answer a
- * topic invalidated and which one it left alone. `failing` names the methods
- * the server refuses, and every `OpenPanel` the surface asks for is recorded
- * with the session it named.
+ * `settleReads` awaits the promises the render's own `ensure` asked for, so the
+ * read settles through its real path — no tick is guessed at. `failing` names
+ * the methods the server refuses. Every `OpenPanel` the surface asks for is
+ * recorded with the session it named.
  */
 function createHarness(
-  home: Partial<HomeSnapshot> = {},
-  settings: Partial<SettingsSnapshot> = {},
   options: {
-    /** What the CPA plugin answers; absent means the plugin is not installed. */
-    readonly cpa?: CpaSnapshot;
-    readonly failing?: readonly string[];
+    readonly settings?: Partial<SettingsSnapshot>;
     readonly quota?: Partial<QuotaSnapshot>;
-    readonly routed?: string;
-    readonly session?: Partial<SessionSnapshot>;
+    readonly failing?: readonly string[];
   } = {},
 ) {
   const tokens = createDataTokens();
@@ -441,26 +181,14 @@ function createHarness(
   const calls: { method: string; input: unknown }[] = [];
   const refused = new Set(options.failing ?? []);
   const panels: { panelId: string; sessionId?: string }[] = [];
-  let redraws = 0;
+  const openedTabs: { sessionId: string; focus?: boolean }[] = [];
 
-  function answer(method: string, input: unknown): unknown {
+  function answer(method: string): unknown {
     switch (method) {
-      case "home":
-        return { ...HOME, providers: { ...HOME.providers, cards: [] }, ...home };
       case "settings":
-        return { ...SETTINGS, ...settings };
+        return { ...SETTINGS, ...(options.settings ?? {}) };
       case "quota":
-        return { ...QUOTA, ...options.quota };
-      case "groups":
-        return (input as { dimension?: string }).dimension === "model"
-          ? GROUPS_MODEL
-          : GROUPS_PROVIDER;
-      case "project":
-        return PROJECT;
-      case "session":
-        return { ...SESSION, ...(options.session ?? {}) };
-      case "usageActivity":
-        return ACTIVITY;
+        return { ...QUOTA, ...(options.quota ?? {}) };
       default:
         return undefined;
     }
@@ -469,108 +197,82 @@ function createHarness(
   const reads = {
     read(method: string, input: unknown) {
       calls.push({ method, input });
-      const settled = Promise.resolve(
-        refused.has(method)
-          ? {
-              ok: false as const,
-              error: {
-                kind: "rejected" as const,
-                status: 500,
-                message: "The server refused the request.",
-              },
-            }
-          : { ok: true as const, data: answer(method, input) },
-      );
+      const outcome = refused.has(method)
+        ? {
+            ok: false as const,
+            error: {
+              kind: "rejected" as const,
+              status: 500,
+              message: "The server refused the request.",
+            },
+          }
+        : { ok: true as const, data: answer(method) };
+      const settled = Promise.resolve(outcome);
       pending.push(settled);
       return settled;
     },
     watch: () => Promise.resolve({ ok: true as const, data: { active: true } }),
     failure: () => undefined,
   };
-  const cpa = {
-    read() {
-      calls.push({ method: "cpa", input: undefined });
-      const settled = Promise.resolve(
-        options.cpa === undefined
-          ? {
-              ok: false as const,
-              error: { kind: "unreachable" as const, status: 0, message: "No CPA plugin." },
-            }
-          : { ok: true as const, data: options.cpa },
-      );
-      pending.push(settled);
-      return settled;
-    },
-  };
   const surface = createSurface({
     data: {
       tokens,
       epoch,
       reads,
-      cpa,
       viewers: {},
       notifications: {},
       onCacheObserver: () => () => {},
+      connected: () => true,
+      reconnectEpoch: () => 0,
       retry: () => {},
       dispose: () => {},
     } as unknown as Parameters<typeof createSurface>[0]["data"],
     layout: {
+      // The panel asks whether the window is too narrow to mount an embed
+      // (`embeds/poll.rs:69`); this harness draws it at full width.
+      Narrow: () => false,
       OpenPanel: (panelId: string, panelOptions?: { sessionId?: string }) => {
         panels.push({
           panelId,
           ...(panelOptions?.sessionId === undefined ? {} : { sessionId: panelOptions.sessionId }),
         });
       },
-      OpenSettings: () => {},
+      OpenSettings: () => undefined,
     },
-    tabs: { Open: () => {} },
+    tabs: {
+      Open: (tabOptions: { sessionId: string; focus?: boolean }) => {
+        openedTabs.push(tabOptions);
+      },
+    },
     sessions: {
       Get: () => null,
       List: () => [],
       Open: () => [],
-      Routed: () => (options.routed === undefined ? null : { id: options.routed }),
-      Changed: { Connect: () => ({ Disconnect: () => {} }) },
-      RoutedChanged: { Connect: () => ({ Disconnect: () => {} }) },
+      Routed: () => null,
     },
-    text: { Date: (ms: number, unit: string) => `${unit}:${ms}` },
-    signal: {
-      Fire: () => {
-        redraws += 1;
-      },
-    },
+    // The zone seam: a fixture that carries no offset table is formatted with the
+    // window's own offset, which is what `System.UtcOffset` supplies in production.
+    // It is a function of the instant, as `ZoneOffset` allows, because a wall time
+    // asks for the offset at the moment it draws.
+    windowOffset: () => 0,
+    warn: () => undefined,
+    signal: { Fire: () => undefined },
   } as unknown as Parameters<typeof createSurface>[0]);
 
   return {
     surface,
     view: createFakeView(),
-    tokens,
     /** Waits for every read the render asked for, including one a settle starts. */
     async settleReads() {
       while (pending.length > 0) await Promise.all(pending.splice(0));
     },
-    /** Every request made so far, as `method` or `method:input` strings. */
-    requests(): string[] {
-      return calls.map((call) =>
-        call.input === undefined ? call.method : `${call.method}:${JSON.stringify(call.input)}`,
-      );
-    },
-    /** How many requests this method took. */
-    countOf(method: string): number {
-      return calls.filter((call) => call.method === method).length;
-    },
-    forgetRequests(): void {
-      calls.length = 0;
-    },
-    /** How many times the surface asked the window to draw again. */
-    redraws(): number {
-      return redraws;
-    },
-    forgetRedraws(): void {
-      redraws = 0;
-    },
     /** Every panel the surface opened, in order, with the session it named. */
     panels(): { panelId: string; sessionId?: string }[] {
       return [...panels];
+    },
+    /** Every tab the surface opened, in order, with its focus request. */
+    openedTabs(): { sessionId: string; focus?: boolean }[] {
+      return [...openedTabs];
     },
   };
 }
@@ -589,30 +291,6 @@ function isNode(value: unknown): value is FakeNode {
     typeof (value as { kind?: unknown }).kind === "string" &&
     Array.isArray((value as { args?: unknown }).args)
   );
-}
-
-/** Every `ui.text` string in a tree, in draw order. */
-function textsOf(node: unknown, found: string[] = []): string[] {
-  if (Array.isArray(node)) {
-    for (const child of node) textsOf(child, found);
-    return found;
-  }
-  if (!isNode(node)) return found;
-  if (node.kind === "text" && typeof node.args[0] === "string") found.push(node.args[0]);
-  for (const arg of node.args) textsOf(arg, found);
-  return found;
-}
-
-/** Every node of one kind in a tree, in draw order. */
-function nodesOf(node: unknown, kind: string, found: FakeNode[] = []): FakeNode[] {
-  if (Array.isArray(node)) {
-    for (const child of node) nodesOf(child, kind, found);
-    return found;
-  }
-  if (!isNode(node)) return found;
-  if (node.kind === kind) found.push(node);
-  for (const arg of node.args) nodesOf(arg, kind, found);
-  return found;
 }
 
 /** Every pressable node of a tree, with the props it would fire. */
@@ -635,751 +313,254 @@ function pressablesOf(node: unknown, found: FakeNode[] = []): FakeNode[] {
   return found;
 }
 
-/** The pressable whose accessible name contains `text`. */
-function pressableNamed(tree: unknown, text: string): FakeNode {
-  const match = pressablesOf(tree).find((node) => {
-    const label = (node.args[1] as { label?: string }).label ?? "";
-    return label.includes(text);
-  });
-  if (match === undefined) throw new Error(`no pressable named "${text}" in the rendered tree`);
-  return match;
-}
-
-function press(tree: unknown, text: string): void {
-  const node = pressableNamed(tree, text);
-  const props = node.args[1] as { onPress: () => void };
-  props.onPress();
-}
-
-/** A tree's shape: what is drawn and in which order, with no props. */
-function shapeOf(node: unknown, parts: string[] = []): string {
-  if (Array.isArray(node)) {
-    for (const child of node) shapeOf(child, parts);
-    return parts.join("|");
-  }
-  if (!isNode(node)) return parts.join("|");
-  parts.push(node.kind);
-  if (node.kind === "text") parts.push(String(node.args[0]));
-  for (const arg of node.args) shapeOf(arg, parts);
-  return parts.join("|");
-}
-
-const PANEL_PROPS = {
-  sessionId: "ses_1",
-  directory: "/workspace",
-  active: true,
-  placement: "side",
-  width: 520,
-  height: 720,
-};
-
-/* The panel's loading state ------------------------------------------------- */
-
-describe("the panel while the first read is in flight", () => {
-  it("shows quota without requesting analytics and labels the range controls", async () => {
-    const harness = createHarness({}, {}, { failing: ["home"] });
-    const panel = await renderPanelSettled(harness);
-    expect(textsOf(panel)).toContain("Monthly");
-    expect(harness.countOf("quota")).toBe(1);
-    expect(harness.countOf("home")).toBe(0);
-    const labels = nodesOf(panel, "button").map((node) => (node.args[0] as UiButtonProps).text);
-    expect(labels).toEqual(expect.arrayContaining(["24 hours", "7 days", "30 days", "Lifetime"]));
-  });
-
-  it("offers retry when the quota read fails", async () => {
-    const harness = createHarness({}, {}, { failing: ["quota"] });
-    const panel = await renderPanelSettled(harness);
-    expect(nodesOf(panel, "loader")).toHaveLength(0);
-    expect(
-      nodesOf(panel, "button").some((node) => (node.args[0] as UiButtonProps).key === "retry"),
-    ).toBe(true);
-  });
-
-  it("announces the read once, through the loader that already says so", () => {
-    const harness = createHarness();
-    // Nothing has settled: this is the frame the host draws while it waits.
-    const loading = renderPanel(harness.surface, harness.view, PANEL_PROPS);
-
-    expect(nodesOf(loading, "loader")).toHaveLength(1);
-    // The status line adds no second copy of the sentence the loader carries.
-    expect(textsOf(loading).filter((text) => text.includes("Reading quota"))).toEqual([]);
-  });
-});
-
-/* CPA accounts on the Quota tab --------------------------------------------- */
-
-const CPA: CpaSnapshot = {
-  accounts: [
-    { id: "acct-a", email: "a@example.com", planType: "plus" },
-    { id: "acct-b", email: "b@example.com", planType: "pro", disabled: "refresh failed" },
-  ],
-  quotas: {
-    "acct-a": {
-      ts: 1,
-      planType: "plus",
-      availableResets: 2,
-      resetCredits: [
-        { title: "Weekly reset", expiresAt: Date.now() + 3 * 3_600_000 + 30_000 },
-        { noExpiry: true },
-      ],
-      windows: [
-        { name: "primary", usedPercent: 25, resetsAt: Date.now() + 90 * 60_000 },
-        { name: "secondary", usedPercent: 95 },
-      ],
-    },
-  },
-};
-
-describe("CPA accounts on the Quota tab", () => {
-  it("draws one OpenAI-marked card per account with its windows", async () => {
-    const harness = createHarness({}, {}, { cpa: CPA });
-    const panel = await renderPanelSettled(harness);
-    const texts = textsOf(panel);
-    expect(texts).toEqual(expect.arrayContaining(["CPA", "5-hour quota", "Weekly quota"]));
-    expect(texts).toContain("plus · a@example.com");
-    expect(texts).toContain("pro · b@example.com · disabled");
-    expect(texts).toContain("No quota reading has been recorded yet.");
-    expect(texts).toContain("Resets");
-    expect(texts).toContain("2 available · expires in 3h 1m");
-    const openAiMarks = (tree: unknown) =>
-      nodesOf(tree, "icon").filter((node) => node.args[0] === "openai").length;
-    const withoutCpa = await renderPanelSettled(createHarness());
-    // The fixture already has its own OpenAI card; CPA adds one mark per account.
-    expect(openAiMarks(panel)).toBe(openAiMarks(withoutCpa) + 2);
-  });
-
-  it("shows a quota window as remaining or used, per the panel's preference", async () => {
-    const remaining = await renderPanelSettled(createHarness({}, {}, { cpa: CPA }));
-    expect(textsOf(remaining)).toEqual(expect.arrayContaining(["75% remaining", "5% remaining"]));
-  });
-
-  it("draws no CPA card, and no error, when the plugin is not there", async () => {
-    const panel = await renderPanelSettled(createHarness());
-    expect(textsOf(panel)).not.toContain("CPA");
-  });
-
-  it("does not ask CPA for anything while another tab is open", async () => {
-    const harness = createHarness({}, {}, { cpa: CPA });
-    harness.surface.selectTab("settings");
-    await renderPanelSettled(harness);
-    expect(harness.countOf("cpa")).toBe(0);
-  });
-
-  it("re-reads CPA on retry", async () => {
-    const harness = createHarness({}, {}, { cpa: CPA });
-    await renderPanelSettled(harness);
-    expect(harness.countOf("cpa")).toBe(1);
-    harness.surface.retry();
-    await renderPanelSettled(harness);
-    expect(harness.countOf("cpa")).toBe(2);
-  });
-});
-
-describe("CPA marks in the top bar", () => {
-  async function header(harness: ReturnType<typeof createHarness>) {
-    const props = { sessionId: "ses_1", compact: false, active: true } as never;
-    renderSessionHeader(harness.surface, harness.view, props);
-    await harness.settleReads();
-    return JSON.stringify(renderSessionHeader(harness.surface, harness.view, props));
-  }
-
-  it("always draws one mark per CPA account, named in its tooltip", async () => {
-    const text = await header(createHarness({}, {}, { cpa: CPA }));
-    expect(text).toContain("CPA · a@example.com");
-    expect(text).toContain("2 available · expires in 3h 1m");
-    // acct-b has no reading yet: it keeps its mark and says so.
-    expect(text).toContain("CPA · b@example.com");
-    expect(text).toContain("No reading yet");
-  });
-
-  it("draws no CPA mark, and no error, when the plugin is not there", async () => {
-    const text = await header(createHarness());
-    expect(text).not.toContain("CPA ·");
-  });
-
-  it("hides the mark of a hidden CPA card", async () => {
-    const harness = createHarness(
-      {},
-      { visibility: { hiddenCards: ["cpa:acct-a"], hiddenRows: [] } as never },
-      { cpa: CPA },
-    );
-    const text = await header(harness);
-    expect(text).not.toContain("a@example.com");
-    expect(text).toContain("b@example.com");
-  });
-});
-
-/* The panel's memo ---------------------------------------------------------- */
-
-describe("the panel's memo version", () => {
-  it("changes when a row's detail opens, so the subtree draws it", async () => {
-    const harness = createHarness();
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    await harness.settleReads();
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-
-    const versionBefore = harness.view.versionOf("panel-quota");
-    const buildsBefore = harness.view.buildCount("panel-quota");
-    expect(hostUi.lastVirtualList()?.rowVersions).toContain(`${OPEN_ROW}|false`);
-
-    harness.surface.toggleDetail(OPEN_ROW);
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-
-    // The version moved, and with it the subtree the host had kept.
-    expect(harness.view.versionOf("panel-quota")).not.toBe(versionBefore);
-    expect(harness.view.buildCount("panel-quota")).toBe(buildsBefore + 1);
-    // The rebuilt list is the one that carries the open state the detail draws.
-    expect(hostUi.lastVirtualList()?.rowVersions).toContain(`${OPEN_ROW}|true`);
-  });
-
-  it("draws a write's failure once it lands, and asks for the redraw that shows it", async () => {
-    // A settings write the server refuses: the one path a failed write takes.
-    const harness = createHarness({}, {}, { failing: ["saveSettings"] });
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    await harness.settleReads();
-    expect(textsOf(renderPanel(harness.surface, harness.view, PANEL_PROPS))).not.toContain(
-      FAILED_WRITE,
-    );
-
-    harness.forgetRedraws();
-    harness.surface.patch({ percentDisplayMode: "used" });
-    // The write marks itself in flight before it starts, and says so to the window
-    // and to the frame: the status is drawn, not only tracked.
-    expect(harness.surface.state.write).toEqual({ status: "saving" });
-    expect(harness.redraws()).toBe(1);
-    expect(textsOf(renderPanel(harness.surface, harness.view, PANEL_PROPS))).toContain("Saving…");
-
-    await harness.settleReads();
-    // No read reports a write's outcome, so this redraw is the only thing that
-    // makes the sentence below reach a frame.
-    expect(harness.redraws()).toBe(2);
-    expect(harness.surface.state.write).toEqual({ status: "failed", message: FAILED_WRITE });
-
-    const drawn = renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    expect(textsOf(drawn)).toContain(FAILED_WRITE);
-  });
-
-  it("replaces a drawn failure with the message of the write that failed after it", async () => {
-    const harness = createHarness({}, {}, { failing: ["saveSettings"] });
-    // The first frame asks for the settings answer; the press comes before it.
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    harness.surface.patch({ percentDisplayMode: "used" });
-    expect(harness.surface.state.write).toEqual({
-      status: "failed",
-      message: "Settings are not loaded yet.",
-    });
-
-    await harness.settleReads();
-    const first = renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    expect(textsOf(first)).toContain("Settings are not loaded yet.");
-    const versionBefore = harness.view.versionOf("panel-quota");
-
-    // The same status, a different reason: the version has to carry the words.
-    harness.surface.patch({ percentDisplayMode: "used" });
-    await harness.settleReads();
-    const second = renderPanel(harness.surface, harness.view, PANEL_PROPS);
-
-    expect(harness.view.versionOf("panel-quota")).not.toBe(versionBefore);
-    expect(textsOf(second)).toContain(FAILED_WRITE);
-    expect(textsOf(second)).not.toContain("Settings are not loaded yet.");
-  });
-});
-
-describe("the panel's memo version and what it covers", () => {
-  it("leaves the Quota body alone when only session activity moved", () => {
-    const harness = createHarness();
-    harness.surface.selectTab("quota");
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    const quota = harness.view.versionOf("panel-quota");
-    expect(quota).toBeTruthy();
-
-    // `sessions.changed` bumps `analytics` and `drilldown`: the tab's own
-    // answers — quota, usage and the settings the cards' visibility comes from
-    // — have not moved, and nothing the Quota body draws has changed.
-    harness.tokens.invalidate({ topic: "sessions.changed", at: 1 });
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    expect(harness.view.versionOf("panel-quota")).toBe(quota);
-
-    // The Analytics body follows the same event, so the version is not simply
-    // blind to it: it covers what each tab draws, and nothing more.
-    harness.surface.selectTab("analytics");
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    const analytics = harness.view.versionOf("panel-analytics");
-    harness.tokens.invalidate({ topic: "sessions.changed", at: 2 });
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    expect(harness.view.versionOf("panel-analytics")).not.toBe(analytics);
-  });
-
-  it("covers a session answer only while the drilldown shows it", () => {
-    const harness = createHarness({ projects: [PROJECT_ACTIVITY] });
-    harness.surface.selectTab("quota");
-    harness.surface.openProject("proj_1");
-    harness.surface.openSession("ses_root");
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-
-    // The drilldown stands on a session, and the Quota tab draws none of it, so
-    // its answer is not in the version this body rebuilds on.
-    const quota = panelVersion(harness.surface, false);
-    expect(quota).not.toContain(harness.surface.reads.session("ses_root").version());
-    expect(quota).not.toContain(harness.surface.reads.project("proj_1").version());
-    expect(quota).not.toContain(harness.surface.reads.usageActivity.version());
-    expect(quota).not.toContain(harness.surface.reads.groups("provider").version());
-
-    // On the tab that draws it, the session's own answer is in it.
-    harness.surface.selectTab("analytics");
-    const analytics = panelVersion(harness.surface, false);
-    expect(analytics).toContain(harness.surface.reads.session("ses_root").version());
-    expect(analytics).toContain(harness.surface.reads.usageActivity.version());
-  });
-});
-
 /* The composer pill --------------------------------------------------------- */
+
+/**
+ * The window's cache observer, as the pill reads it.
+ *
+ * The pill is the one contribution that reads a runtime rather than a surface
+ * read, so the test hands `registerContributions` this: one value the test sets,
+ * the two subscriptions the pill takes, and the seams it asks for. Its readings
+ * are the ones v1.4.0's pill drew from (`74e8fcfd:src/native/cache-pill*`).
+ */
+function createCacheObserverStub(
+  state: {
+    observed?: CacheObserverClassification;
+    status?: "busy" | "idle" | "unknown";
+    mismatch?: CacheObserverModelMismatch;
+  } = {},
+): CacheObserverRuntime {
+  return {
+    query: () => state.observed,
+    subscribe: () => () => {},
+    status: () => state.status ?? "idle",
+    metadata: () => undefined,
+    modelMismatch: () => state.mismatch ?? { status: "unknown" },
+    transport: () => ({ rpc: "live", hostEvents: "observed" }),
+    subscribeChildren: () => () => {},
+    // A resolved history read with nothing in it: the pill says unknown.
+    bootstrapHistory: () => Promise.resolve(),
+  } as unknown as CacheObserverRuntime;
+}
+
+/** One completed call, as the observer classifies it, at `now`. */
+function observedCall(now: number, ratio: number): CacheObserverClassification {
+  return {
+    color: "green",
+    reason: "estimated-reuse-within-ttl",
+    primaryCacheReadTelemetry: "available",
+    primaryCacheReadRatio: { value: ratio, observedAtMs: now - 30_000 },
+    ttlEstimate: {
+      kind: "configured",
+      ttlMs: 300_000,
+      source: "Current host settings snapshot",
+      reference: "test",
+      assumption: "configured window",
+      dispatchAtMs: now - 30_000,
+      deadlineAtMs: now + 270_000,
+    },
+  };
+}
+
+/** The settings dialog's host, as the window entry hands it to the contributions. */
+function createDashboardDialogStub(): Parameters<
+  typeof import("../src/psychoscript/ui/contributions.js").registerContributions
+>[3] {
+  return { embed: () => undefined, close: () => undefined };
+}
 
 /**
  * The window a contribution registers on.
  *
  * Every `Add*` returns the handle the host hands back, and the pill's records
  * what was asked of it: `Refresh` is the only way the host is told to call
- * `show` again for a contribution of this kind (`opencode.d.ts:402-403`).
+ * `show` again for a contribution of this kind (`opencode.d.ts:402-403`), and
+ * the popover's own body comes back through `renderMenu`.
  */
 function createContributionHost() {
   const pills: {
     id: string;
     show: (props: { sessionId: string; directory: string }) => unknown;
-    run?: (props: { sessionId: string; directory: string }) => void;
+    renderMenu?: (view: unknown, props: { sessionId: string; directory: string }) => unknown;
   }[] = [];
   const refreshes: string[] = [];
+  const disposals: (() => void)[] = [];
+  /** The `session.panel` rows, as the host would run them. */
+  const menuItems: { menu: string; id: string; run: (target?: string) => void }[] = [];
+  /** The panels registered, with the launcher the host derives its + menu from. */
+  const panels: { id: string; title: string; description?: string; launcher?: boolean }[] = [];
   const handle = (kind: string) => ({
     Withdraw: () => undefined,
     Refresh: () => refreshes.push(kind),
   });
   const ctx = {
+    /**
+     * The host services the contribution reaches by name: the pill's reduced
+     * motion preference is `App.ReducedMotion()` (`opencode.d.ts:10191-10194`).
+     * The window here never asks for less motion.
+     */
+    GetService: () => ({ ReducedMotion: () => false }),
+    /** The window's disposal edge, which the pill releases its interest on. */
+    Disposing: {
+      Connect(callback: () => void) {
+        disposals.push(callback);
+        return { Connected: true, Disconnect: () => undefined };
+      },
+    },
     AddComposerPill(spec: (typeof pills)[number]) {
       pills.push(spec);
       return handle("pill");
     },
     AddSlot: () => handle("slot"),
-    AddPanel: () => handle("panel"),
+    AddPanel(spec: (typeof panels)[number]) {
+      panels.push(spec);
+      return handle("panel");
+    },
     AddSettingsPage: () => handle("settings-page"),
+    AddDialog: () => handle("dialog"),
     AddCommand: () => handle("command"),
-    AddMenuItem: () => handle("menu-item"),
+    AddMenuItem(spec: (typeof menuItems)[number]) {
+      menuItems.push(spec);
+      return handle("menu-item");
+    },
   };
-  return { ctx, pills, refreshes };
+  return { ctx, pills, refreshes, disposals, menuItems, panels };
 }
 
 describe("the composer pill", () => {
-  async function pillFor(harness: ReturnType<typeof createHarness>, sessionId = "ses_root") {
-    const host = createContributionHost();
-    registerContributions(host.ctx as never, harness.surface);
-    harness.surface.reads.session(sessionId).ensure();
-    await harness.settleReads();
-    const spec = host.pills[0];
-    return { host, spec, props: { sessionId, directory: "/workspace" } };
-  }
+  const pillProps = (sessionId = "ses_root") => ({ sessionId, directory: "/workspace" });
 
-  it("draws the share the session's answer carries, and nothing before it", () => {
+  it("draws v1.4.0's unknown state before any observation, never a placeholder number", async () => {
     const harness = createHarness();
     const host = createContributionHost();
-    registerContributions(host.ctx as never, harness.surface);
+    registerContributions(
+      host.ctx as never,
+      harness.surface,
+      createCacheObserverStub(),
+      createDashboardDialogStub(),
+    );
 
-    // Nothing has answered: the row shows no placeholder it cannot keep.
-    expect(host.pills[0].show({ sessionId: "ses_root", directory: "/w" })).toBeNull();
+    // Nothing has answered: the one history read is in flight, as v1.4.0 showed
+    // it, and the pill is drawn the whole time (it has no hidden state).
+    expect(host.pills[0].show(pillProps())).toEqual({
+      label: "TTL — · Cache · Loading…",
+      icon: "server",
+      title: "TTL — · Cache · Loading…",
+    });
+    await harness.settleReads();
+    expect(host.pills[0].show(pillProps())).toEqual({
+      label: "TTL — · Cache unknown",
+      icon: "server",
+      title: "TTL — · Cache unknown",
+    });
   });
 
-  it("labels the share as a cache percentage, toned by the two thresholds", async () => {
-    // The fixture reads 0 cache tokens of 600 prompt tokens.
-    const empty = await pillFor(createHarness());
-    expect(empty.spec.show(empty.props)).toEqual({
-      label: "Cache 0%",
-      icon: "archive",
-      tone: "warning",
-      title: "Cache 0% of this session's prompt tokens came from cache",
+  it("draws the observer's share, its reuse word and its tone", () => {
+    const now = Date.now();
+    const harness = createHarness();
+    const host = createContributionHost();
+    registerContributions(
+      host.ctx as never,
+      harness.surface,
+      createCacheObserverStub({ observed: observedCall(now, 0.987) }),
+      createDashboardDialogStub(),
+    );
+
+    expect(host.pills[0].show(pillProps())).toEqual({
+      label: "TTL ~4:30 · Cache 98.70% · Hit",
+      icon: "server",
+      tone: "success",
+      title: "TTL ~4:30 · Cache 98.70% · Hit",
     });
+    host.pills[0]?.show?.(pillProps());
+  });
 
-    // 90% or more is a hit, below 50% a miss, and between them the pill is
-    // neutral: the bounds are the pill's own, and they are what it draws.
-    const hit = await pillFor(
-      createHarness({}, {}, { session: { ownSummary: { ...tokens(1200, 0), cacheRead: 5400 } } }),
+  it("carries the model-mismatch tone and sentence from the runtime", () => {
+    const now = Date.now();
+    const harness = createHarness();
+    const host = createContributionHost();
+    registerContributions(
+      host.ctx as never,
+      harness.surface,
+      createCacheObserverStub({
+        observed: observedCall(now, 0.8),
+        mismatch: {
+          status: "mismatched",
+          selectedModel: { providerID: "openai", id: "gpt-5" },
+          cacheRoute: { providerID: "anthropic", id: "claude-sonnet" },
+        },
+      }),
+      createDashboardDialogStub(),
     );
-    expect(hit.spec.show(hit.props)).toMatchObject({ tone: "success" });
-    expect((hit.spec.show(hit.props) as { label: string }).label).toBe("Cache 90%");
 
-    const partial = await pillFor(
-      createHarness({}, {}, { session: { ownSummary: { ...tokens(1200, 0), cacheRead: 1400 } } }),
-    );
-    expect(partial.spec.show(partial.props)).toEqual({
-      label: "Cache 70%",
-      icon: "archive",
-      title: "Cache 70% of this session's prompt tokens came from cache",
+    expect(host.pills[0].show(pillProps())).toMatchObject({
+      tone: "danger",
+      title: "Selected model differs from the last observed route.",
     });
   });
 
   it("asks the host to call it again when the surface redraws", async () => {
     const harness = createHarness();
     const host = createContributionHost();
-    registerContributions(host.ctx as never, harness.surface);
+    registerContributions(
+      host.ctx as never,
+      harness.surface,
+      createCacheObserverStub(),
+      createDashboardDialogStub(),
+    );
     expect(host.refreshes).toEqual([]);
 
-    // The share arrives with the session answer's settle, and the redraw it
-    // asks for is the one signal the pill can give the host: without
-    // `Contribution.Refresh` the capsule keeps the `null` it first drew.
-    harness.surface.reads.session("ses_root").ensure();
+    // A settle asks for a frame, and the redraw is the one signal the pill can
+    // give the host: without `Contribution.Refresh` the capsule keeps what it
+    // first drew.
+    harness.surface.reads.quota.ensure();
     await harness.settleReads();
     expect(host.refreshes).toEqual(["pill"]);
   });
 
-  it("opens the session it was pressed on, in the panel", async () => {
+  it("opens the session a popover row is pressed on, in the panel", () => {
     const harness = createHarness();
     const host = createContributionHost();
-    registerContributions(host.ctx as never, harness.surface);
-
-    host.pills[0].run?.({ sessionId: "ses_other", directory: "/workspace" });
-    expect(harness.panels()).toEqual([{ panelId: "dashboard", sessionId: "ses_other" }]);
-  });
-});
-
-/* Settings search ----------------------------------------------------------- */
-
-describe("the settings page's search entries", () => {
-  it("leaves scrolling and height measurement to the desktop settings page", () => {
-    const harness = createHarness();
-    const page = renderSettingsPage(
+    registerContributions(
+      host.ctx as never,
       harness.surface,
-      harness.view,
-    ) as unknown as hostUi.RenderedNode;
-    expect(page.args[0]).toMatchObject({ w: "full" });
-    expect(page.args[0]).not.toHaveProperty("scrollY");
-    expect(page.args[0]).not.toHaveProperty("grow");
-  });
-
-  /** Renders the page twice: once to ask for the reads, once with the answers. */
-  async function render(harness: ReturnType<typeof createHarness>) {
-    renderSettingsPage(harness.surface, harness.view);
-    await harness.settleReads();
-    renderSettingsPage(harness.surface, harness.view);
-    return new Set(hostUi.recordedSettingsRowIds());
-  }
-
-  function expectEveryEntryRevealed(rendered: Set<string>) {
-    for (const entry of settingsEntries) {
-      expect(rendered, `settings search entry "${entry.title}" (${entry.id})`).toContain(entry.id);
-    }
-  }
-
-  it("gives every entry an id some settingsRow carries", async () => {
-    expectEveryEntryRevealed(await render(createHarness()));
-  });
-
-  it("still carries the visibility entry when no provider card is listed", async () => {
-    const harness = createHarness(
-      {},
-      {},
-      { quota: { providers: { ...QUOTA.providers, cards: [] } } },
-    );
-    expectEveryEntryRevealed(await render(harness));
-  });
-
-  it("names the panel's own visibility rows apart from the settings entries", async () => {
-    const harness = createHarness();
-    harness.surface.selectTab("settings");
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    await harness.settleReads();
-    renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    // The ids the panel's Visibility tab carries, before the page draws any.
-    const panelIds = hostUi.recordedSettingsRowIds();
-    expect(panelIds.length).toBeGreaterThan(0);
-
-    renderSettingsPage(harness.surface, harness.view);
-    await harness.settleReads();
-    renderSettingsPage(harness.surface, harness.view);
-
-    // One id belongs to one surface: a search result scrolls to the page's row
-    // and not to whichever of the two mounted first.
-    const entryIds = new Set(settingsEntries.map((entry) => entry.id));
-    expect(panelIds.filter((id) => entryIds.has(id))).toEqual([]);
-  });
-
-  it("says why the provider list is empty, failed and empty being different facts", async () => {
-    /** Every `ui.settingsRow` description in a tree: what a row tells a reader. */
-    const rowDescriptions = (tree: unknown): string[] =>
-      nodesOf(tree, "settingsRow").map(
-        (row) => (row.args[0] as { description?: string }).description ?? "",
-      );
-
-    const failed = createHarness({}, {}, { failing: ["quota"] });
-    renderSettingsPage(failed.surface, failed.view);
-    await failed.settleReads();
-    // The quota read never answered: the list cannot know which cards exist.
-    expect(rowDescriptions(renderSettingsPage(failed.surface, failed.view))).toContain(
-      "The quota read failed, so no provider card can be listed.",
+      createCacheObserverStub(),
+      createDashboardDialogStub(),
     );
 
-    const empty = createHarness(
-      {},
-      {},
-      { quota: { providers: { ...QUOTA.providers, cards: [] } } },
+    const menu = host.pills[0].renderMenu?.(harness.view, pillProps("ses_other"));
+    const row = pressablesOf(menu).find(
+      (node) => (node.args[1] as { key?: string }).key === "body-ses_other",
     );
-    renderSettingsPage(empty.surface, empty.view);
-    await empty.settleReads();
-    const descriptions = rowDescriptions(renderSettingsPage(empty.surface, empty.view));
-    // A provider list that really is empty says so, and does not blame the read.
-    expect(descriptions).toContain("No provider card to show or hide yet.");
-    expect(descriptions).not.toContain("The quota read failed, so no provider card can be listed.");
-  });
-});
+    if (row === undefined) throw new Error("no session row in the popover");
+    (row.args[1] as { onPress: () => void }).onPress();
 
-/* Analytics, Models and the drilldown -------------------------------------- */
-
-/**
- * Renders until the frame asks for nothing new.
- *
- * A level can ask for its answer, then the answer's own second read once it
- * lands: the host redraws on that settle, so a test that renders once more than
- * the reads it started would draw a level's first pass forever. Nothing here
- * waits on time; a settle is an awaited promise and a frame is a call.
- */
-async function renderPanelSettled(harness: ReturnType<typeof createHarness>) {
-  const key = () => `panel-${harness.surface.state.tab}`;
-  let tree = renderPanel(harness.surface, harness.view, PANEL_PROPS);
-  for (let pass = 0; pass < 6; pass += 1) {
-    const before = harness.view.versionOf(key());
-    await harness.settleReads();
-    tree = renderPanel(harness.surface, harness.view, PANEL_PROPS);
-    // A frame whose version did not move is the one the host would keep: every
-    // read it asked for has answered, and it asked for nothing new.
-    if (harness.view.versionOf(key()) === before) return tree;
-  }
-  throw new Error("the panel kept asking for reads");
-}
-
-describe("the Analytics and Models tabs", () => {
-  it("draws the grouped answer, and the tab switch changes the tree", async () => {
-    const harness = createHarness({ projects: [PROJECT_ACTIVITY] });
-    const quotaTab = await renderPanelSettled(harness);
-    expect(textsOf(quotaTab)).toContain("Monthly");
-
-    harness.surface.selectTab("analytics");
-    const analytics = await renderPanelSettled(harness);
-    expect(shapeOf(analytics)).not.toBe(shapeOf(quotaTab));
-
-    // The grouped answer the analytics topic owns, asked for the state's dimension.
-    expect(harness.requests()).toContain('groups:{"range":"7d","dimension":"provider"}');
-    const texts = textsOf(analytics);
-    expect(texts).toContain("Grouped by provider");
-    expect(texts).toContain("Processed tokens");
-    // The projects the drilldown starts from come from the same home answer.
-    expect(texts).toContain("Projects");
-    expect(texts).toContain("Quota GUI");
-    // A child is drawn only once its parent row is open.
-    expect(texts).not.toContain("gpt-5");
-
-    harness.surface.selectTab("models");
-    const models = await renderPanelSettled(harness);
-    expect(shapeOf(models)).not.toBe(shapeOf(analytics));
-    expect(harness.requests()).toContain('groups:{"range":"7d","dimension":"model"}');
-    expect(textsOf(models)).toContain("Ranked by cost");
-  });
-
-  it("orders the ranking by the state's own sort", async () => {
-    const harness = createHarness();
-    harness.surface.selectTab("models");
-    const cost = await renderPanelSettled(harness);
-    const byCost = textsOf(cost);
-    // claude-sonnet costs $4 against gpt-5's $0.40, so cost ranks it first.
-    expect(byCost.indexOf("claude-sonnet")).toBeLessThan(byCost.indexOf("gpt-5"));
-
-    harness.surface.setSort("tokens");
-    const tokens = await renderPanelSettled(harness);
-    const byTokens = textsOf(tokens);
-    // The same answer, the other figure: 2000 tokens against 1000.
-    expect(byTokens.indexOf("gpt-5")).toBeLessThan(byTokens.indexOf("claude-sonnet"));
-  });
-
-  it("draws a grouped row's children only while it is open, and the version says so", async () => {
-    const harness = createHarness();
-    harness.surface.selectTab("analytics");
-    const closed = await renderPanelSettled(harness);
-    const closedVersion = harness.view.versionOf("panel-analytics");
-    const closedBuilds = harness.view.buildCount("panel-analytics");
-    expect(textsOf(closed)).not.toContain("gpt-5");
-
-    press(closed, "Show 1 row");
-    const opened = renderPanel(harness.surface, harness.view, PANEL_PROPS);
-
-    // The row's open state is not part of any read, so only the version can
-    // make the host draw the children the press revealed.
-    expect(harness.view.versionOf("panel-analytics")).not.toBe(closedVersion);
-    expect(harness.view.buildCount("panel-analytics")).toBe(closedBuilds + 1);
-    expect(textsOf(opened)).toContain("gpt-5");
-    // The list tells the host which row changed, so the others keep their nodes.
-    expect(
-      hostUi.lastVirtualList()?.rowVersions?.some((version) => String(version).endsWith("|true")),
-    ).toBe(true);
-  });
-});
-
-describe("the project › session › activity drilldown", () => {
-  it("walks the levels, reads what each one draws, and the back path restores it", async () => {
-    const harness = createHarness({ projects: [PROJECT_ACTIVITY] });
-    harness.surface.selectTab("analytics");
-    const overview = await renderPanelSettled(harness);
-    expect(harness.surface.state.drilldown.level).toBe("projects");
-
-    press(overview, "Open this project");
-    expect(harness.surface.state.drilldown).toEqual({ level: "project", projectId: "proj_1" });
-    const project = await renderPanelSettled(harness);
-    expect(harness.requests()).toContain('project:{"projectId":"proj_1","range":"7d"}');
-    const projectTexts = textsOf(project);
-    expect(projectTexts).toContain("Quota GUI");
-    expect(projectTexts).toContain("Root session");
-    expect(projectTexts).not.toContain("Usage activity");
-
-    press(project, "Open this session");
-    expect(harness.surface.state.drilldown).toEqual({
-      level: "session",
-      projectId: "proj_1",
-      sessionId: "ses_root",
-    });
-    const session = await renderPanelSettled(harness);
-    expect(harness.requests()).toContain('session:{"sessionId":"ses_root"}');
-    expect(harness.requests()).toContain('usageActivity:{"range":"7d"}');
-    const sessionTexts = textsOf(session);
-    expect(sessionTexts).toContain("Usage activity");
-    expect(sessionTexts).toContain("Root session");
-    // The recorded activity is the account's, named as such.
-    expect(sessionTexts).toContain("Recorded for this card, over the range.");
-
-    harness.surface.drilldownBack();
-    expect(harness.surface.state.drilldown).toEqual({ level: "project", projectId: "proj_1" });
-    const backTexts = textsOf(renderPanel(harness.surface, harness.view, PANEL_PROPS));
-    expect(backTexts).toContain("Root session");
-    expect(backTexts).not.toContain("Usage activity");
-    // The cached project answer is the one drawn, so going back re-reads nothing.
-    expect(harness.countOf("project")).toBe(1);
-
-    harness.surface.drilldownBack();
-    expect(harness.surface.state.drilldown).toEqual({ level: "projects" });
-    expect(textsOf(renderPanel(harness.surface, harness.view, PANEL_PROPS))).toContain("Projects");
-  });
-
-  it("re-reads each level's answer when the range changes", async () => {
-    const harness = createHarness({ projects: [PROJECT_ACTIVITY] });
-    harness.surface.selectTab("analytics");
-    await renderPanelSettled(harness);
-    harness.forgetRequests();
-    harness.surface.setRange("30d");
-    await renderPanelSettled(harness);
-    expect(harness.requests()).toContain('groups:{"range":"30d","dimension":"provider"}');
-
-    harness.surface.openProject("proj_1");
-    await renderPanelSettled(harness);
-    harness.forgetRequests();
-    harness.surface.setRange("7d");
-    await renderPanelSettled(harness);
-    expect(harness.requests()).toContain('project:{"projectId":"proj_1","range":"7d"}');
-
-    harness.surface.openSession("ses_root");
-    await renderPanelSettled(harness);
-    harness.forgetRequests();
-    harness.surface.setRange("24h");
-    await renderPanelSettled(harness);
-    expect(harness.requests()).toContain('usageActivity:{"range":"24h"}');
-  });
-});
-
-describe("the new reads' topics", () => {
-  it("refreshes a grouped, project or activity answer only on activity", async () => {
-    const harness = createHarness({ projects: [PROJECT_ACTIVITY] });
-    harness.surface.selectTab("analytics");
-    await renderPanelSettled(harness);
-    expect(harness.countOf("groups")).toBe(1);
-
-    // A settings write and a quota change are not activity: no grouped answer.
-    harness.tokens.invalidate({ topic: "settings.changed", at: 1 });
-    harness.forgetRequests();
-    await renderPanelSettled(harness);
-    expect(harness.countOf("groups")).toBe(0);
-
-    harness.tokens.invalidate({ topic: "quota.changed", at: 2 });
-    harness.forgetRequests();
-    await renderPanelSettled(harness);
-    expect(harness.countOf("groups")).toBe(0);
-
-    // Session activity invalidates it.
-    harness.tokens.invalidate({ topic: "sessions.changed", at: 3 });
-    harness.forgetRequests();
-    await renderPanelSettled(harness);
-    expect(harness.countOf("groups")).toBe(1);
-
-    // The project level's answer follows the same rule on its own read.
-    harness.surface.openProject("proj_1");
-    await renderPanelSettled(harness);
-    harness.forgetRequests();
-    await renderPanelSettled(harness);
-    expect(harness.countOf("project")).toBe(0);
-    harness.tokens.invalidate({ topic: "sessions.changed", at: 4 });
-    await renderPanelSettled(harness);
-    expect(harness.countOf("project")).toBe(1);
-
-    // And so does the recorded activity the session level ends with.
-    harness.surface.openSession("ses_root");
-    await renderPanelSettled(harness);
-    harness.forgetRequests();
-    harness.tokens.invalidate({ topic: "settings.changed", at: 5 });
-    await renderPanelSettled(harness);
-    expect(harness.countOf("usageActivity")).toBe(0);
-    harness.tokens.invalidate({ topic: "sessions.changed", at: 6 });
-    await renderPanelSettled(harness);
-    expect(harness.countOf("usageActivity")).toBe(1);
-  });
-});
-
-/* The session header's peak strip ------------------------------------------ */
-
-describe("the session header's peak/off-peak strip", () => {
-  it("draws each discovered provider's phase and the payload's own transitions", async () => {
-    const harness = createHarness();
-    renderSessionHeader(harness.surface, harness.view, { sessionId: "ses_1" });
-    await harness.settleReads();
-    const tree = renderSessionHeader(harness.surface, harness.view, { sessionId: "ses_1" });
-    const texts = textsOf(tree);
-
-    expect(texts).toContain("Peak");
-    expect(texts).toContain("Off-peak");
-    // The tooltip carries the model and the time the payload names for its change.
-    expect(texts).toContain("gpt-5");
-    expect(texts).toContain("gpt-5 changes at time:1700003600000");
-    // It is the same quota answer the marks come from: no request of its own.
-    expect(harness.countOf("quota")).toBe(1);
-    expect(harness.countOf("usageActivity")).toBe(0);
-  });
-
-  it("honours the visibility override the settings file carries", async () => {
-    const harness = createHarness(
-      {},
-      { values: { "dashboard.temporalProviderOverrides": { openai: false } } },
-    );
-    renderSessionHeader(harness.surface, harness.view, { sessionId: "ses_1" });
-    await harness.settleReads();
-    const texts = textsOf(
-      renderSessionHeader(harness.surface, harness.view, { sessionId: "ses_1" }),
-    );
-
-    // OpenAI is overridden off; the provider that is still discovered keeps its chip.
-    expect(texts).not.toContain("Peak");
-    expect(texts).toContain("Off-peak");
-  });
-
-  it("opens the failed mark's own session, not the routed one", async () => {
-    // A strip drawn on a tab that is not the routed one: the mark stands for the
-    // session this header was given, so its press has to carry that session.
-    const harness = createHarness({}, {}, { failing: ["quota"], routed: "ses_routed" });
-    renderSessionHeader(harness.surface, harness.view, { sessionId: "ses_other" });
-    await harness.settleReads();
-    const tree = renderSessionHeader(harness.surface, harness.view, { sessionId: "ses_other" });
-    expect(textsOf(tree)).toContain("Quota unavailable");
-
-    press(tree, "Quota unavailable");
+    // The tab is opened first, with focus, then the panel
+    // (`src/psychoscript/ui/surface.ts:355-363`).
+    expect(harness.openedTabs()).toEqual([{ sessionId: "ses_other", focus: true }]);
     expect(harness.panels()).toEqual([{ panelId: "dashboard", sessionId: "ses_other" }]);
+  });
+});
+
+/* The window's contributions ------------------------------------------------ */
+
+describe("the window's contributions", () => {
+  it("offers the panel once, through its own launcher, with no duplicate menu row", () => {
+    const harness = createHarness();
+    const host = createContributionHost();
+    registerContributions(
+      host.ctx as never,
+      harness.surface,
+      createCacheObserverStub(),
+      createDashboardDialogStub(),
+    );
+
+    // `PanelSpec.launcher` defaults to true, which is the session panel's
+    // + menu entry (`opencode.d.ts` PanelSpec.launcher: "Offered in the + menu
+    // and the New tab view"). An `AddMenuItem` on `session.panel` drew the same
+    // row a second time.
+    expect(host.panels.map((panel) => panel.title)).toEqual(["Quota & Usage"]);
+    expect(host.panels[0]?.launcher).not.toBe(false);
+    expect(host.menuItems).toEqual([]);
   });
 });

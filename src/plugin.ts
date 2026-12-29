@@ -12,7 +12,6 @@ import { type DashboardLease, startDashboard } from "./gui/lifecycle.js";
 import { scrubLogReason } from "./gui/log.js";
 import { registerDashboardRpc } from "./gui/rpc.js";
 import { observeAnthropicApiResponse } from "./lib/anthropic-api-rate-limits.js";
-import { projectOpenCodeCacheObserverEvent } from "./lib/cache-observer-ingestion.js";
 import { readClaudeObservedTtl } from "./lib/claude-agent-transcript-ttl.js";
 import { createClaudeAgentTtlTracker } from "./lib/claude-agent-ttl-tracker.js";
 import { resolveOpenCodeLocationRoots } from "./lib/config-file-utils.js";
@@ -35,6 +34,8 @@ import {
   resolveQuotaResetRetryDelayMs,
 } from "./lib/quota-retry-wait.js";
 import type { QuotaSurfaceHost } from "./lib/quota-surface-data.js";
+import { clearOpenCodeGoNotSubscribedCache } from "./providers/opencode-go.js";
+import { projectOpenCodeCacheObserverEvent } from "./shared/cache-observer-ingestion.js";
 
 /** An error as one line that is safe to log: tokens redacted, at most 120 characters. */
 function logReason(error: unknown): string {
@@ -44,6 +45,8 @@ function logReason(error: unknown): string {
 const MAX_PENDING_CACHE_OBSERVER_EVENTS = 512;
 const MAX_SAMPLED_SESSIONS = 1_024;
 const HOST_EVENT_RECONNECT_DELAY_MS = 1_000;
+/** A credential change burst (e.g. updated + switched) refreshes quota once. */
+const CREDENTIAL_QUOTA_REFRESH_COALESCE_MS = 50;
 type ProjectedCacheObserverEvent = NonNullable<
   ReturnType<typeof projectOpenCodeCacheObserverEvent>
 >;
@@ -367,6 +370,18 @@ export const QuotaToastPlugin = Plugin.define({
     // Declared before the tracker so its callback can reach the dashboard
     // runtime's import exclusion sink once the host has bound.
     let dashboardLease: DashboardLease | undefined;
+    let credentialRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleCredentialQuotaRefresh = (): void => {
+      if (disposed || credentialRefreshTimer !== undefined) return;
+      credentialRefreshTimer = setTimeout(() => {
+        credentialRefreshTimer = undefined;
+        if (disposed) return;
+        const snapshots = dashboardLease?.runtime?.snapshots;
+        if (!snapshots) return;
+        snapshots.credentialsChanged();
+      }, CREDENTIAL_QUOTA_REFRESH_COALESCE_MS);
+      credentialRefreshTimer.unref?.();
+    };
     const claudeTtl = createClaudeAgentTtlTracker({
       directory: ctx.location.directory,
       read: readClaudeObservedTtl,
@@ -394,6 +409,8 @@ export const QuotaToastPlugin = Plugin.define({
             }
             if (event.type === "credential.updated" || event.type === "credential.switched") {
               notifyCredentialsChanged();
+              clearOpenCodeGoNotSubscribedCache();
+              scheduleCredentialQuotaRefresh();
             }
             try {
               autoResume.handleEvent(event);
@@ -477,10 +494,13 @@ export const QuotaToastPlugin = Plugin.define({
 
     // Attach the native RPC transport to the same host runtime the web
     // transport receives. It is available when web is disabled or its bind
-    // failed, and it never constructs another source/snapshot/service.
+    // failed, and it never constructs another source/snapshot/service. The
+    // Session domain is the host's own read, so it joins the runtime here
+    // rather than being reconstructed by the transport.
     if (dashboardLease?.runtime && ctx.rpc) {
       try {
-        dashboardRpc = await registerDashboardRpc(ctx.rpc, dashboardLease.runtime, {
+        const rpcRuntime = { ...dashboardLease.runtime, session: ctx.session };
+        dashboardRpc = await registerDashboardRpc(ctx.rpc, rpcRuntime, {
           location: ctx.location,
           onWatchSnapshot: (attemptNonce) => {
             const at = Date.now();
@@ -506,6 +526,10 @@ export const QuotaToastPlugin = Plugin.define({
 
     return async () => {
       disposed = true;
+      if (credentialRefreshTimer !== undefined) {
+        clearTimeout(credentialRefreshTimer);
+        credentialRefreshTimer = undefined;
+      }
       hostEvents.abort();
       autoResume.dispose();
       claudeTtl.dispose();
