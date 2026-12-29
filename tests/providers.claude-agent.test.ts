@@ -29,6 +29,8 @@ vi.mock("../src/lib/opencode-auth.js", async (importOriginal) => ({
   readCredentialRows: vi.fn().mockResolvedValue([]),
 }));
 
+const NOW_MS = Date.parse("2026-12-29T13:07:00.000Z");
+
 /** The local HH:MM clock the provider renders for a retry deadline. */
 function localClock(retryAtMs: number): string {
   const retry = new Date(retryAtMs);
@@ -635,6 +637,52 @@ describe("claude agent provider", () => {
     ]);
   });
 
+  it("maps Claude Code's own /usage result into normal provider rows", async () => {
+    const { getAnthropicDiagnostics } = await import("../src/lib/anthropic.js");
+    vi.mocked(getAnthropicDiagnostics).mockResolvedValueOnce({
+      installed: true,
+      version: "2.1.337",
+      authStatus: "authenticated",
+      quotaSupported: true,
+      quotaSource: "claude-cli-usage",
+      binaryPath: "claude (PATH)",
+      checkedCommands: ["claude -p /usage --output-format json"],
+      attemptOutcome: "fresh",
+      quotaMeasuredAtMs: NOW_MS,
+      quota: {
+        success: true,
+        five_hour: { percentRemaining: 64, resetTimeIso: "2026-12-29T15:00:00.000Z" },
+        seven_day: { percentRemaining: 94, resetTimeIso: "2027-01-04T17:00:00.000Z" },
+      },
+    } as never);
+    const out = await claudeAgentProvider.fetch(
+      createProviderAvailabilityContext({ providerIds: ["claude-agent"] }),
+    );
+    expectAttemptedWithNoErrors(out);
+    expect(out.entries.map((entry) => entry.accounting.acquisitionMethod)).toEqual([
+      "local_cli",
+      "local_cli",
+    ]);
+    expect(visibleEntries(out.entries, "claude-agent")).toEqual([
+      {
+        name: "Claude Agent 5h",
+        group: "Claude Agent",
+        label: "5h:",
+        semantic: { metric: { kind: "window", window: "five_hour" }, prominence: "primary" },
+        percentRemaining: 64,
+        resetTimeIso: "2026-12-29T15:00:00.000Z",
+      },
+      {
+        name: "Claude Agent Weekly",
+        group: "Claude Agent",
+        label: "Weekly:",
+        semantic: { metric: { kind: "window", window: "week" }, prominence: "primary" },
+        percentRemaining: 94,
+        resetTimeIso: "2027-01-04T17:00:00.000Z",
+      },
+    ]);
+  });
+
   it("keeps OpenCode account rows and CLI provider rows separate", async () => {
     const { readCredentialRows } = await import("../src/lib/opencode-auth.js");
     const { queryAnthropicQuotaWithOAuth, getAnthropicDiagnostics } = await import(
@@ -1212,7 +1260,9 @@ describe("claude agent provider", () => {
     expect(claudeAgentProvider.id).toBe("claude-agent");
     expect(getAnthropicDiagnostics).toHaveBeenCalledWith({
       binaryPath: undefined,
+      pollIntervalMs: undefined,
       requestTimeoutMs: undefined,
+      cliUsage: true,
     });
     expect(getAnthropicDiagnostics).toHaveBeenCalledOnce();
     expect(queryAnthropicQuotaWithOAuth).not.toHaveBeenCalled();
@@ -1302,7 +1352,9 @@ describe("claude agent provider", () => {
     ).toEqual([70]);
     expect(getAnthropicDiagnostics).toHaveBeenNthCalledWith(2, {
       binaryPath: undefined,
+      pollIntervalMs: undefined,
       requestTimeoutMs: undefined,
+      cliUsage: true,
     });
   });
 

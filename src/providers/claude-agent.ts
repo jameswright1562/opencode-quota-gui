@@ -271,6 +271,7 @@ export const claudeAgentProvider: QuotaProvider = {
         ...(ctx.operationCache ? { operationCache: ctx.operationCache } : {}),
         requestTimeoutMs: ctx.config?.requestTimeoutMs,
         pollIntervalMs: ctx.config?.claudeAgentPollIntervalMs,
+        cliUsage: true,
         ...(forceRefresh ? { forceRefresh: true } : {}),
       });
     } catch {
@@ -310,7 +311,10 @@ export const claudeAgentProvider: QuotaProvider = {
 
     if (diagnostics.quotaSupported && diagnostics.quota) {
       const acquisitionMethod: QuotaToastEntry["accounting"]["acquisitionMethod"] =
-        diagnostics.quotaSource === "claude-auth-status-json" ? "local_cli" : "remote_api";
+        diagnostics.quotaSource === "claude-auth-status-json" ||
+        diagnostics.quotaSource === "claude-cli-usage"
+          ? "local_cli"
+          : "remote_api";
       // A skipped or failed read reports the login's earlier measurement, so the row keeps the
       // time it was observed instead of claiming an observation this cycle did not make.
       const resetsObservedAtMs =

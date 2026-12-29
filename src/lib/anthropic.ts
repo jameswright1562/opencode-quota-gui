@@ -44,6 +44,7 @@ const DEFAULT_CLAUDE_BINARY = "claude";
 /** How `binaryPath` reads when the default `claude` ran from PATH. */
 const CLAUDE_ON_PATH_DISPLAY = "claude (PATH)";
 const CLAUDE_COMMAND_TIMEOUT_MS = 3_000;
+const CLAUDE_USAGE_COMMAND_TIMEOUT_MS = 15_000;
 /** Window for treating a failed credential-file read as a transient write race. */
 const CLAUDE_CREDENTIALS_READ_RETRY_MS = 60_000;
 const ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
@@ -134,6 +135,7 @@ export type AnthropicResult = AnthropicQuotaResult | AnthropicQuotaError | null;
 export type AnthropicAuthStatus = "authenticated" | "unauthenticated" | "unknown";
 export type AnthropicQuotaSource =
   | "claude-auth-status-json"
+  | "claude-cli-usage"
   | "claude-credentials-oauth-api"
   | "none";
 
@@ -210,6 +212,8 @@ export interface AnthropicProbeOptions {
   requestTimeoutMs?: number;
   /** Minimum spacing between Anthropic usage requests for Claude Agent. */
   pollIntervalMs?: number;
+  /** Read Claude's own local `/usage` report before calling the OAuth usage endpoint. */
+  cliUsage?: boolean;
   /**
    * Budget for one `claude` CLI invocation (`--version`, `auth status`). The
    * default is the product's probe budget; callers that spawn a CLI on a
@@ -812,6 +816,265 @@ function parseUsageResponse(
     seven_day: windowWithFixedEvidence(windows.sevenDay, SEVEN_DAY_WINDOW_MS, observedAtMs),
     ...(extraUsage ? { extra_usage: extraUsage } : {}),
   };
+}
+
+const CLAUDE_CLI_USAGE_MONTHS: Readonly<Record<string, number>> = Object.freeze({
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  sep: 8,
+  oct: 9,
+  nov: 10,
+  dec: 11,
+});
+
+function zonedParts(ms: number, timeZone: string): Record<string, string> | undefined {
+  try {
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    const parts = formatter.formatToParts(new Date(ms));
+    return Object.fromEntries(
+      parts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/** Convert a wall-clock instant in an IANA timezone to epoch milliseconds. */
+function wallTimeToUtcMs(
+  timeZone: string,
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+): number | undefined {
+  const targetUtc = Date.UTC(year, month, day, hour, minute);
+  let guess = targetUtc;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const parts = zonedParts(guess, timeZone);
+    if (!parts) return undefined;
+    const actual = Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour),
+      Number(parts.minute),
+    );
+    const difference = targetUtc - actual;
+    if (difference === 0) {
+      const roundTrip = zonedParts(guess, timeZone);
+      return roundTrip &&
+        Number(roundTrip.year) === year &&
+        Number(roundTrip.month) - 1 === month &&
+        Number(roundTrip.day) === day &&
+        Number(roundTrip.hour) === hour &&
+        Number(roundTrip.minute) === minute
+        ? guess
+        : undefined;
+    }
+    guess += difference;
+  }
+  const finalParts = zonedParts(guess, timeZone);
+  return finalParts &&
+    Number(finalParts.year) === year &&
+    Number(finalParts.month) - 1 === month &&
+    Number(finalParts.day) === day &&
+    Number(finalParts.hour) === hour &&
+    Number(finalParts.minute) === minute
+    ? guess
+    : undefined;
+}
+
+/**
+ * Parse the reset wording of Claude Code's `/usage` output:
+ * `Dec 29 at 3pm (Europe/London)` or `Jan 4, 2027 at 5pm (Europe/London)`.
+ */
+function parseClaudeCliResetTime(text: string, nowMs: number): string | undefined {
+  const match =
+    /^([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,\s*(\d{4}))?\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^()]+)\))?$/iu.exec(
+      text.trim(),
+    );
+  if (!match) return undefined;
+  const month = CLAUDE_CLI_USAGE_MONTHS[(match[1] ?? "").slice(0, 3).toLowerCase()];
+  const day = Number(match[2]);
+  const explicitYear = match[3] === undefined ? undefined : Number(match[3]);
+  const rawHour = Number(match[4]);
+  const minute = match[5] === undefined ? 0 : Number(match[5]);
+  const meridiem = match[6]?.toLowerCase();
+  const hour =
+    meridiem === undefined ? rawHour : meridiem === "am" ? rawHour % 12 : (rawHour % 12) + 12;
+  if (
+    month === undefined ||
+    !Number.isInteger(day) ||
+    day < 1 ||
+    day > 31 ||
+    !Number.isInteger(hour) ||
+    hour < 0 ||
+    hour > 23 ||
+    !Number.isInteger(minute) ||
+    minute < 0 ||
+    minute > 59
+  ) {
+    return undefined;
+  }
+  const timeZone = match[7]?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (!timeZone) return undefined;
+  const nowParts = zonedParts(nowMs, timeZone);
+  if (!nowParts) return undefined;
+  let year = explicitYear ?? Number(nowParts.year);
+  let resetMs = wallTimeToUtcMs(timeZone, year, month, day, hour, minute);
+  if (resetMs === undefined) return undefined;
+  if (explicitYear === undefined && resetMs < nowMs - 5 * 60_000) {
+    year += 1;
+    resetMs = wallTimeToUtcMs(timeZone, year, month, day, hour, minute);
+    if (resetMs === undefined) return undefined;
+  }
+  return new Date(resetMs).toISOString();
+}
+
+function parseClaudeCliUsageLine(
+  lines: readonly string[],
+  pattern: RegExp,
+  nowMs: number,
+): AnthropicQuotaResult["five_hour"] | undefined {
+  for (const line of lines) {
+    const match = pattern.exec(line);
+    if (!match) continue;
+    const used = Number(match[1]);
+    if (!Number.isFinite(used)) continue;
+    const rest = match[2] ?? "";
+    const resetAt = rest.indexOf("resets ");
+    const resetTimeIso =
+      resetAt === -1
+        ? undefined
+        : parseClaudeCliResetTime(rest.slice(resetAt + "resets ".length), nowMs);
+    const percentRemaining = Math.max(0, Math.min(100, Math.round(100 - used)));
+    return {
+      percentRemaining,
+      ...(resetTimeIso === undefined ? {} : { resetTimeIso }),
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Parse the text result of `claude -p "/usage" --output-format json`.
+ *
+ * The CLI reports only the two display percentages and reset wording; no
+ * token, response body or account identifier appears in the result string.
+ */
+export function parseClaudeCliUsageResult(
+  text: string,
+  nowMs = Date.now(),
+): AnthropicQuotaResult | null {
+  const lines = String(text ?? "")
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const fiveHour = parseClaudeCliUsageLine(
+    lines,
+    /^Current session:\s*(\d+(?:\.\d+)?)%\s+used\b(.*)$/iu,
+    nowMs,
+  );
+  const sevenDay = parseClaudeCliUsageLine(
+    lines,
+    /^Current week(?:\s*\(all models\))?:\s*(\d+(?:\.\d+)?)%\s+used\b(.*)$/iu,
+    nowMs,
+  );
+  if (fiveHour === undefined && sevenDay === undefined) return null;
+  return {
+    success: true,
+    ...(fiveHour === undefined ? {} : { five_hour: fiveHour }),
+    ...(sevenDay === undefined ? {} : { seven_day: sevenDay }),
+  };
+}
+
+type CachedClaudeCliUsage = {
+  quota: AnthropicQuotaResult;
+  commandDisplay: string;
+  measuredAtMs: number;
+  expiresAtMs: number;
+};
+
+const claudeCliUsageCache = new Map<string, CachedClaudeCliUsage>();
+
+function claudeCliUsageCacheKey(local: AnthropicLocalDiagnostics): string {
+  const configDir = local.configDirectory?.state === "resolved" ? local.configDirectory.path : "";
+  return JSON.stringify([
+    local.effectiveBinary ?? "",
+    configDir,
+    local.accountHint ?? "",
+    local.version ?? "",
+  ]);
+}
+
+function parseJsonObject(text: string): unknown {
+  const start = text.indexOf("{");
+  if (start === -1) return undefined;
+  try {
+    return JSON.parse(text.slice(start));
+  } catch {
+    return undefined;
+  }
+}
+
+async function readClaudeCliUsage(
+  local: AnthropicLocalDiagnostics,
+  options: AnthropicProbeOptions,
+): Promise<CachedClaudeCliUsage | null> {
+  const nowMs = Date.now();
+  const key = claudeCliUsageCacheKey(local);
+  const cached = claudeCliUsageCache.get(key);
+  if (options.forceRefresh !== true && cached !== undefined && cached.expiresAtMs > nowMs) {
+    return cached;
+  }
+  const binaryPath = local.effectiveBinary ?? resolveAnthropicBinaryPath(options.binaryPath);
+  const command = buildClaudeCommandInvocation(binaryPath, [
+    "-p",
+    "/usage",
+    "--output-format",
+    "json",
+    "--no-session-persistence",
+  ]);
+  let result: ClaudeCommandResult;
+  try {
+    result = await runClaudeCommand(
+      command,
+      Math.max(options.commandTimeoutMs ?? 0, CLAUDE_USAGE_COMMAND_TIMEOUT_MS),
+    );
+  } catch {
+    return null;
+  }
+  if (result.timedOut || result.spawnErrorCode !== undefined || result.code !== 0) return null;
+  const payload = parseJsonObject(result.stdout);
+  const record = asRecord(payload);
+  const text = record?.["result"];
+  if (typeof text !== "string") return null;
+  const quota = parseClaudeCliUsageResult(text, nowMs);
+  if (quota === null) return null;
+  const ttlMs = Math.max(60_000, Math.min(options.pollIntervalMs ?? 180_000, 180_000));
+  const read: CachedClaudeCliUsage = {
+    quota,
+    commandDisplay: command.display,
+    measuredAtMs: nowMs,
+    expiresAtMs: nowMs + ttlMs,
+  };
+  claudeCliUsageCache.set(key, read);
+  return read;
 }
 
 /** Display cap for saved reset segments and the displayed count; larger valid inventories are truncated, not hidden. */
@@ -2317,6 +2580,7 @@ export function clearAnthropicDiagnosticsCacheForTests(): void {
   anthropicOAuthLastGood.clear();
   anthropicOAuthSavedResetsLastGood.clear();
   anthropicOAuthPlainForm.clear();
+  claudeCliUsageCache.clear();
   clearAnthropicOAuthThrottleStateForTests();
   claudeCredentialsLastGoodReads.clear();
   claudeIdentitySuccesses.clear();
@@ -2462,6 +2726,29 @@ export async function getAnthropicDiagnostics(
 
   if (localDiagnostics.authStatus !== "authenticated") {
     return mapLocalDiagnosticsToAnthropicDiagnostics(localDiagnostics);
+  }
+
+  if (options.cliUsage === true) {
+    // Claude Code's own `/usage` report is local and free of the OAuth endpoint's shared rate
+    // limit. It still identifies through the verified CLI login probed above.
+    const cliUsage = await readClaudeCliUsage(localDiagnostics, options);
+    if (cliUsage !== null) {
+      return {
+        installed: localDiagnostics.installed,
+        version: localDiagnostics.version,
+        authStatus: localDiagnostics.authStatus,
+        quotaSupported: true,
+        quotaSource: "claude-cli-usage",
+        binaryPath: localDiagnostics.binaryPath,
+        checkedCommands: [...localDiagnostics.checkedCommands, cliUsage.commandDisplay],
+        quota: cliUsage.quota,
+        attemptOutcome: "fresh",
+        quotaMeasuredAtMs: cliUsage.measuredAtMs,
+        ...(localDiagnostics.planLabel === undefined
+          ? {}
+          : { planLabel: localDiagnostics.planLabel }),
+      };
+    }
   }
 
   const credentials = await readClaudeCliSubscriptionToken(localDiagnostics);
